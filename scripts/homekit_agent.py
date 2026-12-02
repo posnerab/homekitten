@@ -30,6 +30,7 @@ OPERATIONS = ["rename_accessory", "set_characteristic", "create_scene", "update_
 
 
 RULE_FIELDS = {"events", "endEvents", "conditions", "additionalConditions", "clearConditions", "recurrenceWeekdays", "executeOnce"}
+TIME_CONDITIONS = ("before_time", "after_time")
 COMPARISONS = ["equal", "not_equal", "less_than", "greater_than", "at_most", "at_least"]
 
 
@@ -94,7 +95,20 @@ def validate_automation_rules(request):
     def condition(node, depth=0):
         if not isinstance(node, dict) or depth >= 8:
             raise ValueError("Invalid or overly deep condition tree")
-        if node.get("kind") == "presence":
+        if node.get("kind") in TIME_CONDITIONS:
+            if "significantEvent" in node:
+                offset = node.get("offsetMinutes", 0)
+                if (set(node) - {"kind", "significantEvent", "offsetMinutes"}
+                        or node["significantEvent"] not in ("sunrise", "sunset")
+                        or type(offset) is not int or not -720 <= offset <= 720):
+                    raise ValueError("Invalid solar condition")
+            else:
+                hour, minute = node.get("hour"), node.get("minute")
+                if (set(node) != {"kind", "hour", "minute"}
+                        or type(hour) is not int or not 0 <= hour < 24
+                        or type(minute) is not int or not 0 <= minute < 60):
+                    raise ValueError("Invalid clock condition")
+        elif node.get("kind") == "presence":
             if not set(node) <= {"kind", "presence", "presenceUser"} or node.get("presence") not in ("at_home", "not_home") or node.get("presenceUser", "home_users") not in ("home_users", "current_user"):
                 raise ValueError("Invalid presence condition")
         elif node.get("kind") == "characteristic":
@@ -263,10 +277,14 @@ class Client:
             raise RuntimeError("This app build does not support event automation writes; install the updated HomeKitten app.")
         if request["operation"] in ("delete_scene", "delete_automation") and inventory.get("deletionWritesVersion", 0) < 1:
             raise RuntimeError("This app build does not support deletion; install the updated HomeKitten app.")
-        def needs_composition(node):
-            return isinstance(node, dict) and (node.get("kind") == "presence" or any(needs_composition(child) for child in node.get("children", [])))
-        if ("additionalConditions" in request or needs_composition(request.get("conditions"))) and inventory.get("conditionCompositionVersion", 0) < 1:
+        def contains_kind(node, kinds):
+            return isinstance(node, dict) and (node.get("kind") in kinds or any(contains_kind(child, kinds) for child in node.get("children", [])))
+        if ("additionalConditions" in request or contains_kind(request.get("conditions"), {"presence"})) and inventory.get("conditionCompositionVersion", 0) < 1:
             raise RuntimeError("This app build does not support condition composition; install the updated HomeKitten app.")
+        if inventory.get("timeConditionWritesVersion", 0) < 1 and any(
+                contains_kind(request.get(field), TIME_CONDITIONS)
+                for field in ("conditions", "additionalConditions")):
+            raise RuntimeError("Install the HomeKitten app with timeConditionWritesVersion support")
         if any(e.get("presenceEvent") == "every_entry" for key in ("events", "endEvents") for e in request.get(key, [])) and inventory.get("automationWritesVersion", 0) < 2:
             raise RuntimeError("Install the signed app with every-entry event support")
         if any(e.get("kind") == "threshold" for key in ("events", "endEvents") for e in request.get(key, [])) and inventory.get("thresholdWritesVersion", 0) < 1:
@@ -412,6 +430,12 @@ def tool_definitions():
             "kind": {"const": "duration"}, "durationSeconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400}}}
     ]}
     condition = {"oneOf": [
+        {"type": "object", "additionalProperties": False, "required": ["kind", "hour", "minute"], "properties": {
+            "kind": {"enum": list(TIME_CONDITIONS)}, "hour": {"type": "integer", "minimum": 0, "maximum": 23},
+            "minute": {"type": "integer", "minimum": 0, "maximum": 59}}},
+        {"type": "object", "additionalProperties": False, "required": ["kind", "significantEvent"], "properties": {
+            "kind": {"enum": list(TIME_CONDITIONS)}, "significantEvent": {"enum": ["sunrise", "sunset"]},
+            "offsetMinutes": {"type": "integer", "minimum": -720, "maximum": 720}}},
         {"type": "object", "additionalProperties": False, "required": ["kind", "presence"], "properties": {
             "kind": {"const": "presence"}, "presence": {"enum": ["at_home", "not_home"]}, "presenceUser": {"enum": ["home_users", "current_user"]}}},
         {"type": "object", "additionalProperties": False, "required": ["kind", "characteristicID", "value"], "properties": {
@@ -422,7 +446,7 @@ def tool_definitions():
     definitions = [
         {"name": "home_inventory", "description": "Read current HomeKit configuration with UUIDs, automation events, predicate conditions, timing/recurrence rules, and attached actions. Unsupported public-API details are marked. Characteristic values are cached, not fresh sensor reads.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-        {"name": "home_change_execute", "description": "Execute one HomeKit change automatically in a app-authorized connection session. A durable checksum-verified inventory backup and write-ahead receipt are required before submission; returns backupID and recovery assessment. update_scene replaces ALL existing scene actions. create_timer and create_event_automation default to disabled. Event/condition arrays replace existing rules; conditions are declarative all/any/not/characteristic/presence trees. additionalConditions ANDs with the existing native predicate without reconstructing or dropping any clause. Updates disable the automation while editing; failures may leave it disabled. delete_scene and delete_automation require objectID and accept no other change fields. Deletion is permanent and backed up first. Automation deletion keeps shared scenes; its HomeKit-owned actions belong to the deleted rule. Scenes referenced by any automation or owned by HomeKit cannot be deleted. normalize_automation_conditions flattens redundant native AND groups while preserving characteristic identity/value pairs, OR/NOT and all native clauses; accepts only target UUID. rename_service changes one exact service name; set_service_type changes switch/outlet presentation. delete_room, delete_group and delete_zone require an empty unreferenced object and never cascade. remove_bridge requires complete bridgedAccessoryIDs and auditedOpaqueSceneIDs lists, rejects remaining scene/group/native-rule references, and permanently removes the bridge pairing and children without an automatic inverse.",
+        {"name": "home_change_execute", "description": "Execute one HomeKit change automatically in a app-authorized connection session. A durable checksum-verified inventory backup and write-ahead receipt are required before submission; returns backupID and recovery assessment. update_scene replaces ALL existing scene actions. create_timer and create_event_automation default to disabled. Event/condition arrays replace existing rules; conditions are declarative all/any/not/characteristic/presence/before_time/after_time trees. additionalConditions ANDs with the existing native predicate without reconstructing or dropping any clause. Updates disable the automation while editing; failures may leave it disabled. delete_scene and delete_automation require objectID and accept no other change fields. Deletion is permanent and backed up first. Automation deletion keeps shared scenes; its HomeKit-owned actions belong to the deleted rule. Scenes referenced by any automation or owned by HomeKit cannot be deleted. normalize_automation_conditions flattens redundant native AND groups while preserving characteristic identity/value pairs, OR/NOT and all native clauses; accepts only target UUID. rename_service changes one exact service name; set_service_type changes switch/outlet presentation. delete_room, delete_group and delete_zone require an empty unreferenced object and never cascade. remove_bridge requires complete bridgedAccessoryIDs and auditedOpaqueSceneIDs lists, rejects remaining scene/group/native-rule references, and permanently removes the bridge pairing and children without an automatic inverse.",
          "inputSchema": {"type": "object", "required": ["operation", "homeID"],
                          "additionalProperties": False, "$defs": {"condition": condition}, "properties": {
                              "operation": {"type": "string", "enum": OPERATIONS},

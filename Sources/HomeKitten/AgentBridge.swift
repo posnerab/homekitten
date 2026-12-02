@@ -62,6 +62,10 @@ struct AgentEvent: Codable, Sendable, Equatable {
 
 struct AgentCondition: Codable, Sendable {
     let kind: String
+    var hour: Int?
+    var minute: Int?
+    var significantEvent: String?
+    var offsetMinutes: Int?
     let presence: String?
     let presenceUser: String?
     let characteristicID: UUID?
@@ -452,6 +456,26 @@ final class AgentBridge {
 
     private func makeCondition(_ spec: AgentCondition, home: HMHome, depth: Int = 0) throws -> NSPredicate {
         guard depth < 8 else { throw failure("Condition tree is too deep") }
+        if ["before_time", "after_time"].contains(spec.kind) {
+            guard spec.children == nil, spec.value == nil, spec.characteristicID == nil,
+                  spec.presence == nil, spec.presenceUser == nil, spec.comparison == nil else { throw failure("Invalid time condition") }
+            if let name = spec.significantEvent {
+                guard ["sunrise", "sunset"].contains(name), spec.hour == nil, spec.minute == nil,
+                      (-720...720).contains(spec.offsetMinutes ?? 0) else { throw failure("Invalid solar condition") }
+                let event = HMSignificantTimeEvent(significantEvent: name == "sunrise" ? .sunrise : .sunset,
+                                                   offset: DateComponents(minute: spec.offsetMinutes ?? 0))
+                return spec.kind == "before_time" ? HMEventTrigger.predicateForEvaluatingTriggerOccurring(beforeSignificantEvent: event)
+                    : HMEventTrigger.predicateForEvaluatingTriggerOccurring(afterSignificantEvent: event)
+            }
+            guard let hour = spec.hour, let minute = spec.minute, (0...23).contains(hour), (0...59).contains(minute),
+                  spec.offsetMinutes == nil else { throw failure("Invalid clock condition") }
+            let clock = DateComponents(hour: hour, minute: minute)
+            return spec.kind == "before_time" ? HMEventTrigger.predicateForEvaluatingTrigger(occurringBefore: clock)
+                : HMEventTrigger.predicateForEvaluatingTrigger(occurringAfter: clock)
+        }
+        guard spec.hour == nil, spec.minute == nil, spec.significantEvent == nil, spec.offsetMinutes == nil else {
+            throw failure("Clock and solar fields require before_time or after_time")
+        }
         if spec.kind == "presence" {
             guard ["at_home", "not_home"].contains(spec.presence ?? ""),
                   ["home_users", "current_user"].contains(spec.presenceUser ?? "home_users"),
@@ -1047,7 +1071,7 @@ final class AgentBridge {
                    "liveReadsSupported": true, "membershipWritesVersion": 1, "incrementalSceneWritesVersion": 1,
                    "nativeReferenceWritesVersion": 1, "booleanNormalizationVersion": 1, "migrationPlanVersion": 1,
                    "conditionNormalizationVersion": 1, "thresholdWritesVersion": 1, "structuralWritesVersion": 1, "backupConfigurationVersion": 3, "conditionDiagnosticsVersion": 1, "bridgeRemovalVersion": 1,
-                   "automationRulesVersion": 1, "automationWritesVersion": 2, "deletionWritesVersion": 1, "conditionCompositionVersion": 1, "automationRulesSource": "HomeKit public API",
+                   "automationRulesVersion": 1, "automationWritesVersion": 2, "deletionWritesVersion": 1, "conditionCompositionVersion": 1, "timeConditionWritesVersion": 1, "automationRulesSource": "HomeKit public API",
                    "valuesAreCached": true, "homes": homes], to: "inventory.json")
     }
     private func jsonValue(_ value: Any?) -> Any {
