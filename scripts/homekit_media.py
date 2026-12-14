@@ -21,6 +21,8 @@ from homekit_backup import encoded, find
 DATABASE = Path.home() / "Library/HomeKit/core.sqlite"
 INDEX = Path.home() / "Library/Application Support/HomeKitten/SceneMedia/index.json"
 BRIDGE = Path.home() / "Documents/AgentBridge"
+EDITOR_APP = Path.home() / "Applications/HomeKitten Media Editor.app"
+EDITOR_ID = "live.abie.homekitten.media-editor"
 OPERATION = "remove_media_pause"
 FIELDS = {"mediaActionID", "mediaAccessoryID", "mediaPlanToken"}
 
@@ -223,8 +225,17 @@ def editor_plan(home, scene, device, apply):
     if (name != "Apple TV" or list(rooms.values()).count(device["room"]) != 1
             or list(rooms.values()).count(room) != 1):
         raise ValueError("Unrecognized or ambiguous Apple TV room or label")
-    return {"home": home["name"], "room": room, "scene": scene["name"], "deviceRoom": device["room"],
+    return {"homeID": home["id"], "objectID": scene["id"], "mediaAccessoryID": device["id"],
+            "mediaActionID": scene["nativeMediaActions"][0]["id"],
+            "home": home["name"], "room": room, "scene": scene["name"], "deviceRoom": device["room"],
             "device": name, "apply": apply}
+
+
+def preflight(inventory, request):
+    """Fail before a network write enters the bridge queue if the GUI is unavailable."""
+    home, scene, device = validate(inventory, request)
+    if os.environ.get("SSH_CONNECTION"):
+        edit(dict(editor_plan(home, scene, device, False), checkOnly=True))
 
 
 def edit(plan, authorize=None):
@@ -240,35 +251,83 @@ def edit(plan, authorize=None):
         _run_editor(plan, authorize)
 
 
-def _run_editor(plan, authorize):
-    import selectors
-    expected = ["stage", "save", "saved"] if plan["apply"] else ["previewed"]
-    with subprocess.Popen(["/usr/bin/xcrun", "swift", str(Path(__file__).with_name("media_editor.swift"))],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+def verify_editor(app=EDITOR_APP):
+    """Pin the helper's bundle and signing identity before sending any plan."""
+    if not app.is_dir() or app.is_symlink():
+        raise RuntimeError("Install HomeKitten Media Editor on the Mac before using media over SSH")
+    policy = json.loads((Path(__file__).resolve().parents[2] / "apple_apps.json").read_bytes())
+    fingerprint = policy["certificate_sha1"]
+    if not re.fullmatch(r"[A-F0-9]{40}", fingerprint):
+        raise RuntimeError("Invalid media editor signing policy")
+    requirement = f'anchor apple generic and identifier "{EDITOR_ID}" and certificate leaf = H"{fingerprint}"'
+    check = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, app],
+                           capture_output=True, timeout=4)
+    if check.returncode:
+        raise RuntimeError("HomeKitten Media Editor signature or identity mismatch")
+
+
+@contextlib.contextmanager
+def editor_channel():
+    """Launch a fresh GUI app for SSH. Keep local clients on their original path."""
+    with contextlib.ExitStack() as stack:
+        if os.environ.get("SSH_CONNECTION"):
+            verify_editor()
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="homekitten-editor-")))
+            incoming, outgoing = directory / "commands", directory / "replies"
+            for path in (incoming, outgoing):
+                os.mkfifo(path, 0o600)
+            # Open both ends during startup so Launch Services never blocks opening a FIFO.
+            commands = stack.enter_context(incoming.open("r+b", buffering=0))
+            replies = stack.enter_context(outgoing.open("r+b", buffering=0))
+            proc = subprocess.Popen(["/usr/bin/open", "-n", "-g", "-W", "--stdin", incoming,
+                                     "--stdout", outgoing, EDITOR_APP],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            proc = subprocess.Popen(["/usr/bin/xcrun", "swift", str(Path(__file__).with_name("media_editor.swift"))],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            commands, replies = proc.stdin, proc.stdout
         try:
-            proc.stdin.write(encoded(plan) + b"\n")
-            proc.stdin.flush()
-            deadline = time.monotonic() + 28
-            with selectors.DefaultSelector() as poll:
-                poll.register(proc.stdout, selectors.EVENT_READ)
-                for word in expected:
-                    if not poll.select(max(0, deadline - time.monotonic())):
-                        raise RuntimeError("Apple Home editor timed out. Inspect its state before retrying.")
-                    line = proc.stdout.readline().decode().strip()
-                    if line != word:
-                        raise RuntimeError(line[8:] if line.startswith("blocked ") else "Apple Home editor unavailable")
-                    if word in ("stage", "save"):
-                        authorize()
-                        proc.stdin.write((word + "\n").encode())
-                        proc.stdin.flush()
-            if proc.wait(timeout=5):
-                raise RuntimeError("Apple Home editor did not close normally")
+            yield proc, commands, replies
         finally:
-            proc.stdin.close()
+            commands.close()  # Revoke any pending stage/save handshake, including on disconnect.
+            replies.close()
             try:
                 proc.wait(timeout=4)
             except subprocess.TimeoutExpired:
                 proc.terminate()
+                proc.wait(timeout=2)
+
+
+def _run_editor(plan, authorize):
+    import selectors
+    expected = ["stage", "save", "saved"] if plan["apply"] else ["previewed"]
+    if plan.get("checkOnly"):
+        if plan["apply"] or authorize is not None:
+            raise ValueError("A preflight cannot authorize changes")
+        expected = ["ready"]
+    with editor_channel() as (proc, commands, replies):
+        payload = encoded(plan) + b"\n"
+        if len(payload) > 4096 or commands.write(payload) != len(payload):
+            raise RuntimeError("Invalid media editor request size")
+        commands.flush()
+        deadline = time.monotonic() + 28
+        with selectors.DefaultSelector() as poll:
+            poll.register(replies, selectors.EVENT_READ)
+            for word in expected:
+                while not poll.select(0.2):
+                    if proc.poll() is not None:
+                        raise RuntimeError("Media editor exited without a response. Check the Mac login session.")
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("Apple Home editor timed out. Inspect its state before retrying.")
+                line = replies.readline(4096).decode().strip()
+                if line != word:
+                    raise RuntimeError(line[8:] if line.startswith("blocked ") else "Apple Home editor unavailable")
+                if word in ("stage", "save"):
+                    authorize()
+                    commands.write((word + "\n").encode())
+                    commands.flush()
+        if proc.wait(timeout=5):
+            raise RuntimeError("Apple Home editor did not close normally")
 
 
 def preview(client, homeID, objectID):
@@ -279,6 +338,7 @@ def preview(client, homeID, objectID):
     if target(after, homeID, objectID)[3] != request:
         raise ValueError("Scene changed during inspection")
     return {"state": "previewed", "scene": scene["name"], "target": device, "action": "pause",
+            "editor": "signedMacHelper" if os.environ.get("SSH_CONNECTION") else "localMac",
             "retainedActionCount": len(scene["actions"]), "configurationChanged": False,
             "request": request, "recovery": "Manual in Apple Home. No audio archive is captured."}
 

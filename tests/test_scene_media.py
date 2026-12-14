@@ -160,6 +160,109 @@ class SceneMediaTests(unittest.TestCase):
         after["homes"][0]["automations"] = []
         self.assertFalse(media.verified_after(self.inv, after, req))
 
+    def test_network_preflight_precedes_queue_and_backup(self):
+        request = self.plan()
+        bridge = self.base / "bridge"
+        bridge.mkdir()
+        client = agent.LocalClient(bridge)
+        with (patch.dict(media.os.environ, SSH_CONNECTION="test"), patch.object(media, "BRIDGE", bridge),
+              patch.object(client, "inventory", return_value=self.inv),
+              patch.object(media, "edit", side_effect=RuntimeError("permission required")) as run,
+              patch.object(agent, "BackupStore") as store, patch.object(client, "transfer") as transfer):
+            with self.assertRaisesRegex(RuntimeError, "permission required"):
+                client.submit(request)
+            store.assert_not_called()
+            transfer.assert_not_called()
+            plan, = run.call_args.args
+            self.assertTrue(plan["checkOnly"])
+            self.assertFalse(plan["apply"])
+            self.assertNotIn("transaction", plan)
+            for field in ("homeID", "objectID", "mediaActionID", "mediaAccessoryID"):
+                self.assertEqual(plan[field], request[field])
+
+    def test_ssh_signature_failure_never_falls_back(self):
+        with (patch.dict(media.os.environ, SSH_CONNECTION="test"),
+              patch.object(media, "verify_editor", side_effect=RuntimeError("wrong signature")),
+              patch.object(media.subprocess, "Popen") as launch):
+            with self.assertRaisesRegex(RuntimeError, "wrong signature"):
+                media._run_editor({"apply": False}, None)
+            launch.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin", "Mac Launch Services uses private FIFOs")
+    def test_ssh_channel_preview_and_both_authorization_gates(self):
+        # Use real private pipes with a fixture in place of Launch Services.
+        popen = media.subprocess.Popen
+        paths = []
+        def launch(command, **kwargs):
+            self.assertEqual(command[0], "/usr/bin/open")
+            self.assertEqual(command[-1], media.EDITOR_APP)
+            self.assertNotIn("Example", str(command))
+            pipes = [command[command.index(flag)+1] for flag in ("--stdin", "--stdout")]
+            for path in pipes:
+                self.assertTrue(path.is_fifo())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            paths.extend(pipes)
+            return popen([sys.executable, "-c", """
+import json, sys
+with open(sys.argv[1]) as read, open(sys.argv[2], 'w', buffering=1) as write:
+    plan = json.loads(read.readline())
+    if plan.get('checkOnly'):
+        print('ready', file=write)
+    elif plan['apply']:
+        for gate in ('stage', 'save'):
+            print(gate, file=write)
+            if read.readline().strip() != gate:
+                sys.exit(2)
+        print('saved', file=write)
+    else:
+        print('previewed', file=write)
+""", *pipes], **kwargs)
+        request = self.plan()
+        client = Mock()
+        client.inventory.return_value = self.inv
+        with (patch.dict(media.os.environ, SSH_CONNECTION="test"),
+              patch.object(media, "verify_editor") as verify, patch.object(media, "INDEX", self.index),
+              patch.object(media.subprocess, "Popen", side_effect=launch)):
+            result = media.preview(client, **self.ids)
+            self.assertEqual(result["editor"], "signedMacHelper")
+            self.assertFalse(result["configurationChanged"])
+            self.assertEqual(result["request"], request)
+            media.preflight(self.inv, request)
+            authorize = Mock()
+            media._run_editor({"apply": True, "scene": "Example"}, authorize)
+            self.assertEqual(authorize.call_count, 2)
+            revoke = Mock(side_effect=[None, RuntimeError("revoked")])
+            with self.assertRaisesRegex(RuntimeError, "revoked"):
+                media._run_editor({"apply": True}, revoke)
+            self.assertEqual(revoke.call_count, 2)
+            self.assertEqual(verify.call_count, 4)
+            self.assertTrue(all(not p.parent.exists() for p in paths))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Native Swift reservation checks")
+    def test_editor_rejects_substituted_scene_action_target_and_token(self):
+        request = self.plan()
+        home, scene, device = media.validate(self.inv, request)
+        plan = media.editor_plan(home, scene, device, True)
+        plan["transaction"] = dict(id=uid(), sessionID=self.inv["sessionID"], mediaPlanToken=request["mediaPlanToken"])
+        item = json.loads(self.index.read_text())["scenes"][scene["id"]]
+        reservation = dict(scene=scene, mediaEvidence=item)
+        fixture = [plan]
+        for key in ("objectID", "homeID", "mediaActionID", "mediaAccessoryID", "scene", "deviceRoom"):
+            fixture.append(dict(plan, **{key: uid()}))
+        fixture.append(dict(plan, transaction=dict(plan["transaction"], mediaPlanToken="0"*64)))
+        source = pathlib.Path(media.__file__).with_name("media_editor.swift").read_text().split("struct Failure:")[0]
+        test = self.base / "test.swift"
+        test.write_text(source + """
+let plans = try JSONDecoder().decode([Plan].self, from: Data(readLine()!.utf8))
+let evidence = try JSONDecoder().decode(Reservation.self, from: Data(readLine()!.utf8))
+for (index, plan) in plans.enumerated() {
+    precondition(evidence.matches(plan, plan.transaction!) == (index == 0))
+}
+""")
+        media.subprocess.run(["/usr/bin/xcrun", "swift", test], check=True, timeout=30,
+                             input=json.dumps(fixture)+"\n"+json.dumps(reservation)+"\n", text=True)
+
     def transaction(self):
         request = dict(self.plan(), id=uid(), sessionID=self.inv["sessionID"])
         client = Mock(directory=self.base)

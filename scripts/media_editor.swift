@@ -4,8 +4,10 @@ import AppKit
 import ApplicationServices
 
 struct Plan: Decodable {
+    let homeID, objectID, mediaActionID, mediaAccessoryID: UUID
     let home, room, scene, deviceRoom, device: String
     let apply: Bool
+    let checkOnly: Bool?
     let transaction: Transaction?
 }
 
@@ -20,10 +22,74 @@ struct Authorization: Decodable {
     let mediaReady: Bool
 }
 
+// The client must not be able to substitute a different editor target for
+// the one in the signed app's pre-write evidence when acknowledging a gate.
+struct Reservation: Decodable {
+    struct Scene: Decodable { let id: UUID; let name: String }
+    struct Evidence: Decodable {
+        struct Playback: Decodable {
+            struct Target: Decodable { let id: UUID; let room, name: String; let category: Int }
+            let id: UUID
+            let state: String
+            let hasVolume, hasArchive: Bool
+            let targets: [Target]
+        }
+        let homeID: UUID
+        let planToken: String
+        let media: [Playback]
+    }
+    let scene: Scene
+    let mediaEvidence: Evidence
+
+    func matches(_ plan: Plan, _ tx: Transaction) -> Bool {
+        guard scene.id == plan.objectID, scene.name == plan.scene, mediaEvidence.homeID == plan.homeID,
+              mediaEvidence.planToken == tx.mediaPlanToken, mediaEvidence.media.count == 1,
+              let action = mediaEvidence.media.first, action.id == plan.mediaActionID,
+              !action.hasArchive, !action.hasVolume, action.state == "pause",
+              action.targets.count == 1, let target = action.targets.first else { return false }
+        return target.id == plan.mediaAccessoryID && target.category == 24 && target.room == plan.deviceRoom &&
+            [plan.device, plan.deviceRoom + " " + plan.device].contains(target.name)
+    }
+}
+
 struct Failure: Error { let reason: String }
 func require(_ test: Bool, _ reason: String) throws {
     if !test { throw Failure(reason: reason) }
 }
+
+#if MEDIA_APP
+struct Bridge: Decodable {
+    struct Home: Decodable {
+        struct Room: Decodable { let name: String }
+        let id: UUID
+        let name: String
+        let rooms: [Room]
+        let scenes: [Reservation.Scene]
+    }
+    let homes: [Home]
+    let active, writesAllowed: Bool
+    let sessionID: UUID
+    let capturedAt: String
+
+    static func validate(_ plan: Plan) throws {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Documents/AgentBridge/inventory.json")
+        guard let data = try? Data(contentsOf: url), let bridge = try? JSONDecoder().decode(Self.self, from: data) else {
+            throw Failure(reason: "HomeKitten Media Editor cannot read Documents/AgentBridge/inventory.json")
+        }
+        guard bridge.active, let captured = ISO8601DateFormatter().date(from: bridge.capturedAt),
+              (-5...15).contains(-captured.timeIntervalSinceNow),
+              bridge.homes.count == 1, let home = bridge.homes.first, home.id == plan.homeID, home.name == plan.home,
+              home.rooms.filter({ $0.name == plan.room }).count == 1,
+              home.rooms.filter({ $0.name == plan.deviceRoom }).count == 1,
+              home.scenes.filter({ $0.name == plan.scene }).map({ $0.id }) == [plan.objectID],
+              (!plan.apply && plan.checkOnly != true) || bridge.writesAllowed,
+              plan.transaction.map({ $0.sessionID == bridge.sessionID }) ?? true else {
+            throw Failure(reason: "Media editor session or target mismatch")
+        }
+    }
+}
+#endif
 
 typealias AX = AXUIElement
 func attr(_ e: AX, _ key: String) -> AnyObject? {
@@ -91,7 +157,15 @@ final class Editor {
 
     init(_ plan: Plan) throws {
         self.plan = plan
+        try require(plan.device == "Apple TV" && plan.apply == (plan.transaction != nil) &&
+                    !(plan.apply && plan.checkOnly == true),
+                    "Only the single Apple TV Pause workflow is supported")
+        #if MEDIA_APP
+        try require(AXIsProcessTrusted(), "Allow HomeKitten Media Editor in Mac Privacy & Security > Accessibility")
+        try Bridge.validate(plan)
+        #else
         try require(AXIsProcessTrusted(), "Mac agent has no Accessibility access")
+        #endif
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Home")
         guard apps.count == 1, let home = apps.first, home.bundleURL?.path == "/System/Applications/Home.app" else {
             throw Failure(reason: "Open the Apple Home app on the Mac")
@@ -156,10 +230,13 @@ final class Editor {
         }
     }
 
-    func openEditor() throws {
+    func dashboard() throws {
         guard sheet() == nil, string(window,"AXTitle") == plan.home, homeTab() != nil else {
             throw Failure(reason: "Start on the matching Home dashboard with no sheet open")
         }
+    }
+    func openEditor() throws {
+        try dashboard()
         let sceneID = compact(plan.scene) + "-TileCell"
         let sidebars = tree(window).filter { label($0) == plan.room }
         guard let room = one(sidebars, { role($0) == "AXStaticText" && !identifier($0).hasSuffix("-TileCell") }) else {
@@ -209,13 +286,20 @@ final class Editor {
         }
         let base = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/AgentBridge")
         let url = base.appendingPathComponent("responses/\(tx.id.uuidString).json")
-        let ready = try JSONDecoder().decode(Authorization.self, from: Data(contentsOf: url))
-        guard ready.mediaReady, ready.id == tx.id, ready.sessionID == tx.sessionID,
+        let backup = base.appendingPathComponent("backups/\(tx.id.uuidString).media.json")
+        guard let ready = try? JSONDecoder().decode(Authorization.self, from: Data(contentsOf: url)),
+              let reserved = try? JSONDecoder().decode(Reservation.self, from: Data(contentsOf: backup)),
+              reserved.matches(plan, tx), ready.mediaReady, ready.id == tx.id, ready.sessionID == tx.sessionID,
               ready.state == "executing", ready.mediaPlanToken == tx.mediaPlanToken,
               let issued = ISO8601DateFormatter().date(from: ready.updatedAt),
               (-2...35).contains(-issued.timeIntervalSinceNow) else {throw Failure(reason:"Expired media transaction")}
     }
     func run() throws {
+        if plan.checkOnly == true {
+            try dashboard()
+            notify("ready")
+            return
+        }
         defer { cleanup() }
         try openEditor()
         var nodes = try wait("Expected one Apple TV Pause in the matching room",pauseEditor)
@@ -277,7 +361,25 @@ final class Editor {
 }
 
 do {
-    guard let input = readLine() else {throw Failure(reason:"Missing media plan")}
+    #if MEDIA_APP
+    // Launch Services starts a separate, short-lived signed process. Never
+    // wait indefinitely if the SSH client disappears before connecting.
+    alarm(35)
+    // Only opening the app directly can ask for permission. MCP uses a FIFO.
+    var inputInfo = stat()
+    if fstat(STDIN_FILENO, &inputInfo) != 0 || inputInfo.st_mode & S_IFMT != S_IFIFO {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        exit(0)
+    }
+    #endif
+    guard let input = readLine(), input.utf8.count <= 4096 else {throw Failure(reason:"Missing media plan")}
+    #if MEDIA_APP
+    if input == "status" {
+        notify(AXIsProcessTrusted() ? "authorized" : "permission required")
+        exit(0)
+    }
+    #endif
     let plan = try JSONDecoder().decode(Plan.self, from: Data(input.utf8))
     try Editor(plan).run()
 } catch let error as Failure {

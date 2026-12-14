@@ -301,7 +301,7 @@ class Client:
         if request["operation"] == media.OPERATION:
             if not isinstance(self, LocalClient) or self.directory != media.BRIDGE.resolve():
                 raise ValueError("Media removal requires the installed signed local Mac bridge")
-            media.validate(inventory, request)
+            media.preflight(inventory, request)
         normalize_request(request, inventory)
         request["sessionID"] = inventory["sessionID"]
         encoded = json.dumps(request, allow_nan=False).encode()
@@ -530,7 +530,7 @@ def tool_definitions():
                         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["homeID", "pairs"], "properties": {"homeID": {"type": "string", "format": "uuid"},
                             "pairs": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "object", "additionalProperties": False, "required": ["sourceID", "targetID"], "properties": {"sourceID": {"type": "string", "format": "uuid"}, "targetID": {"type": "string", "format": "uuid"}}}}}}})
     definitions.append({"name": "home_media_pause_preview",
-                        "description": "Mac only. Inspect a single Apple TV Pause in the Home editor and cancel without saving. Returns the exact guarded removal request. Start on the matching Home dashboard.",
+                        "description": "Inspect one Apple TV Pause in the Mac Home editor and cancel without saving. Local or SSH via the signed HomeKitten Media Editor. Start on the matching Home dashboard. Returns the exact guarded removal request.",
                         "annotations": {"readOnlyHint": True},
                         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["homeID", "objectID"],
                                         "properties": {k: {"type": "string", "format": "uuid"} for k in ("homeID", "objectID")}}})
@@ -540,7 +540,7 @@ def tool_definitions():
 def dispatch(client, method, params):
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "homekitten-usb", "version": "1.8.0"}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "homekitten-usb", "version": "1.8.1"}}
     if method == "ping":
         return {}
     if method == "tools/list":

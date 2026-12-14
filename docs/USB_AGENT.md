@@ -32,7 +32,9 @@ The client can also run as a standard stdio MCP server:
 python3 /path/to/homekitten/scripts/homekit_agent.py --device <phone-UDID> mcp
 ```
 
-Its tools are `home_inventory`, `home_change_execute`, and `home_change_result`.
+Start with `home_inventory`, `home_change_execute`, and `home_change_result`.
+Use `tools/list` for the current catalog, including reads, recovery, migration
+and the Mac-only `home_media_pause_preview`.
 The older `home_change_propose` call name remains accepted as an alias; it now
 executes automatically when the connection has write access.
 Use the returned UUIDs rather than names to target objects. Inventory values
@@ -430,16 +432,15 @@ See [Controller round trips](CONTROLLER_BACKUPS.md#controller-grouped-condition-
 The Mac client can inspect native playback separately from public HomeKit
 actions. It matches the signed app’s native Home and scene UUIDs and every
 visible action UUID against a short, query-only read of the local Apple Home
-store. It never writes the store or reads playback archives. It does not ask
-for additional permissions. The signed app alone could not enumerate the
+store. It never writes the store or reads playback archives. Inventory does
+not request permissions. The signed app alone could not enumerate the
 media actions on macOS 27.2.1, even using the private manager configuration.
 
 Use the current local client with the installed app and active Agent Access.
 Reconnect an existing MCP client to discover the new operation and preview.
-A trusted SSH client might lack local store or Accessibility access.
+An SSH client still needs read access to the Mac store.
 `pauseRemovalPreviewAvailable` describes scene eligibility. It cannot establish
-that the caller has Accessibility access. When SSH can read media but cannot
-open the editor, use the authorized local Mac client for preview and removal.
+that the editor has Accessibility access. See [network media editor](#network-media-editor).
 
 - Check `macSceneMediaVersion: 1`, `macMediaIndexAvailable: true` and the
   selected scene's `mediaStatus: matched`. The original `actions` array still
@@ -457,8 +458,8 @@ open the editor, use the authorized local Mac client for preview and removal.
 
 1. Use `home_inventory` to identify the exact Home and user-defined scene.
    Start Apple Home on the matching Home dashboard with no sheet open. Leave
-   it undisturbed during the operation. The Mac agent needs existing local
-   Accessibility access, the English Home UI and Xcode's Swift command.
+   it undisturbed during the operation. The editor requires macOS Accessibility
+   and the English Home UI. Local clients use Xcode's Swift command.
 2. Call `home_media_pause_preview` with `homeID` and `objectID` (the scene
    UUID). The CLI equivalent is `media-pause-preview request.json`. The helper
    opens Edit Scene through the tile's context menu, verifies Pause Audio and
@@ -484,3 +485,40 @@ and native membership before deselecting the TV and again before saving. It
 compares the remaining editor tiles and requires fresh public and native
 read-back including retained action IDs, values and scene links. No scene
 is run. This operation cannot create media or edit playback content.
+
+### Network media editor
+
+Client 1.8.1 uses a signed, on-demand Mac app for SSH sessions. It runs in the
+logged-in user's graphical session and exits after one request. The Python
+client checks the signature against the workspace certificate and bundle ID
+before opening two private, temporary named pipes. No credentials, Home data
+or authorization tokens are passed as command arguments. There is no network
+listener or login item. The signed HomeKitten app still owns all transactions.
+
+To install or update the helper on the Mac, run these from Projects with the
+signed Mac HomeKitten app already installed.
+
+```sh
+python3 scripts/apple_apps.py doctor
+python3 homekitten/scripts/install_media_editor.py
+```
+
+Open `~/Applications/HomeKitten Media Editor.app` in Finder once. In **System
+Settings → Privacy & Security → Device Control and Data Access** (Accessibility
+on earlier systems), enable **HomeKitten Media Editor** only. macOS may require
+local authentication. This is a powerful system permission. Avoid granting it
+to SSH, Python or a shell. The helper reads the signed app's current inventory,
+transaction receipt and pre-write evidence under `~/Documents/AgentBridge`.
+The installer verifies the host and helper signatures, preserves an existing
+verified helper under `~/Applications/.HomeKitten-backups`, and never changes
+privacy settings. No iOS or Catalyst app rebuild is needed.
+
+Verify from the Windows client with fresh inventory and the preview above.
+Expect `editor: signedMacHelper`, `state: previewed` and
+`configurationChanged: false`. Check the scene UUID, actions, media and
+automation links again. A separate preflight checks the helper and dashboard
+before queuing a network removal. The helper independently matches the reserved
+scene, action, target and token before staging and again before saving.
+An unavailable helper or permission stops the request. No alternate process
+gets control. Use the original transaction ID to investigate an interrupted
+write. To revoke access, disable the helper in the same settings pane.
