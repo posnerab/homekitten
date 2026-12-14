@@ -314,9 +314,9 @@ replayed; retrieve their transaction outcome and inspect state before retrying.
 
 Mini-Sefarim uses its existing `abie-mini` SSH alias and registers this launcher
 as `homekitten_network`. The workspace `.mcp.registry.json` holds its non-secret
-arguments. If `.local` name resolution fails, `--hostname` selects the Mac's LAN
-address while `--host-key-alias abie-mini.local` retains the trusted host identity.
-Update the address if the Mac's LAN lease changes; do not disable host checking.
+arguments. Let SSH resolve the alias and retain `--host-key-alias abie-mini.local`
+for the existing trusted identity. A stale `--hostname` override takes precedence
+over the alias. Check the registered arguments if the Mac's LAN lease changes.
 
 From Projects on Windows:
 
@@ -437,6 +437,9 @@ media actions on macOS 27.2.1, even using the private manager configuration.
 Use the current local client with the installed app and active Agent Access.
 Reconnect an existing MCP client to discover the new operation and preview.
 A trusted SSH client might lack local store or Accessibility access.
+`pauseRemovalPreviewAvailable` describes scene eligibility. It cannot establish
+that the caller has Accessibility access. When SSH can read media but cannot
+open the editor, use the authorized local Mac client for preview and removal.
 
 - Check `macSceneMediaVersion: 1`, `macMediaIndexAvailable: true` and the
   selected scene's `mediaStatus: matched`. The original `actions` array still

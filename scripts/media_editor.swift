@@ -183,6 +183,13 @@ final class Editor {
     }
 
     var tileID: String { compact(plan.deviceRoom) + "-" + compact(plan.device) + "-TileCell" }
+    // Home publishes the navigation bar before the accessory cells, including
+    // when returning from the picker. Only proceed on the exact scene + tile.
+    func pauseEditor() -> [AX]? {
+        guard checkWindow(), let nodes = editor(), let tile = byID(nodes,tileID),
+              label(tile) == plan.device + ", Pause" else { return nil }
+        return nodes
+    }
     func tiles(_ nodes: [AX]) -> [String] {
         nodes.filter { identifier($0).hasSuffix("-TileCell") }.map { identifier($0) + "|" + label($0) }.sorted()
     }
@@ -211,10 +218,7 @@ final class Editor {
     func run() throws {
         defer { cleanup() }
         try openEditor()
-        guard let start = editor(), let tile = byID(start,tileID), label(tile) == plan.device + ", Pause" else {
-            throw Failure(reason: "Expected one Apple TV Pause in the matching room")
-        }
-        var nodes = start
+        var nodes = try wait("Expected one Apple TV Pause in the matching room",pauseEditor)
         func addButton() -> AX? { one(nodes) { role($0) == "AXButton" && label($0) == "Add or Remove Accessories" } }
         for _ in 0..<3 where addButton() == nil {
             guard let scroll = nodes.first(where:{ role($0) == "AXGroup" && actions($0).contains("AXScrollDownByPage") }) else {
@@ -236,9 +240,10 @@ final class Editor {
         if !plan.apply {
             guard let pickerNodes = controls(picker+"Cancel"), let cancel = byID(pickerNodes,picker+"Cancel") else { throw Failure(reason:"Picker changed") }
             try press(cancel,"Cannot cancel picker")
-            let unchanged = try wait("Editor did not return",editor)
-            guard let close = one(unchanged,{ role($0) == "AXButton" && label($0) == "Cancel" }),
-                  byID(unchanged,tileID).map(label) == plan.device + ", Pause" else { throw Failure(reason:"Cannot confirm unchanged editor") }
+            let unchanged = try wait("Cannot confirm unchanged editor",pauseEditor)
+            guard let close = one(unchanged,{ role($0) == "AXButton" && label($0) == "Cancel" }) else {
+                throw Failure(reason:"Cannot close unchanged editor")
+            }
             try press(close, "Cannot close unchanged scene")
             opened = false
             _ = try wait("Editor did not close") { self.sheet() == nil ? true : nil }
