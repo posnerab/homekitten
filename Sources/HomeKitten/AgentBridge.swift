@@ -94,6 +94,9 @@ struct AgentRequest: Codable, Identifiable, Sendable {
     let removeRoomIDs: [UUID]?
     let removeActionIDs: [UUID]?
     let actionUpdates: [AgentActionUpdate]?
+    var mediaActionID: UUID? = nil
+    var mediaAccessoryID: UUID? = nil
+    var mediaPlanToken: String? = nil
     let referenceMappings: [AgentReferenceMapping]?
     let bridgedAccessoryIDs: [UUID]?
     let auditedOpaqueSceneIDs: [UUID]?
@@ -533,6 +536,14 @@ final class AgentBridge {
 
     private func describe(_ r: AgentRequest) throws -> String {
         let home = try resolveHome(r)
+        #if targetEnvironment(macCatalyst)
+        if r.operation == "remove_media_pause" {
+            return try SceneMedia.validate(r, home: home, scene: scene(r.objectID, in: home))
+        }
+        #endif
+        guard r.mediaActionID == nil, r.mediaAccessoryID == nil, r.mediaPlanToken == nil else {
+            throw failure("Media fields require remove_media_pause")
+        }
         if ["normalize_automation_conditions", "rename_service", "set_service_type", "delete_room", "delete_group", "delete_zone"].contains(r.operation) {
             return try describeStructure(r, home: home)
         }
@@ -589,6 +600,9 @@ final class AgentBridge {
         case "create_scene", "update_scene":
             if r.operation == "update_scene" {
                 let scene = try scene(r.objectID, in: home)
+                #if targetEnvironment(macCatalyst)
+                guard !SceneMedia.hasMedia(home, scene) else { throw failure("Native media present. Use patch_scene to preserve it") }
+                #endif
                 guard scene.actionSetType == HMActionSetTypeUserDefined else { throw failure("Built-in/owned action sets require incremental patch_scene") }
                 text += "Replace all \(scene.actions.count) actions in \(scene.name)\n"
                 text += "Current actions:\n"
@@ -662,6 +676,32 @@ final class AgentBridge {
             return try await executeExtension(r, home: home)
         }
         switch r.operation {
+        #if targetEnvironment(macCatalyst)
+        case "remove_media_pause":
+            let target = try scene(r.objectID, in: home)
+            let original = try SceneMedia.publicState(target)
+            let before = try SceneMedia.validate(r, home: home, scene: target)
+            guard let token = r.mediaPlanToken, before == preview else { throw failure("Changed scene before media edit") }
+            try Data(before.utf8).write(to: directory.appendingPathComponent("backups/\(r.id.uuidString).media.json"), options: .atomic)
+            // The Mac client edits the Home sheet while this transaction owns the write queue.
+            try write(["id": r.id.uuidString, "state": "executing", "mediaReady": true,
+                       "sessionID": sessionID.uuidString, "mediaPlanToken": token, "updatedAt": isoNow()],
+                      to: "responses/\(r.id.uuidString).json")
+            let outcome = directory.appendingPathComponent("incoming/\(r.id.uuidString).media")
+            for _ in 0..<180 {
+                try await Task.sleep(for: .milliseconds(250))
+                guard running, writesAllowed, r.sessionID == sessionID, store?.isAuthorized == true else {
+                    throw failure("Media edit session closed")
+                }
+                guard let data = try? Data(contentsOf: outcome), data.count < 4096,
+                      let receipt = try? JSONDecoder().decode(SceneMedia.Receipt.self, from: data),
+                      receipt.id == r.id, receipt.sessionID == r.sessionID, receipt.token == r.mediaPlanToken else { continue }
+                guard receipt.verified, try SceneMedia.publicState(scene(r.objectID, in: resolveHome(r))) == original
+                    else { throw failure("Media removal unverified. Inspect Apple Home and the transaction before retrying") }
+                return "Apple TV Pause removed. Mac client verified the native action and retained scene actions."
+            }
+            throw failure("Media edit outcome unknown. Inspect Apple Home and the transaction before retrying")
+        #endif
         case "remove_bridge":
             return try await HomeBridgeRemoval.remove(r, home: home, currentHome: { [weak self] in
                 self?.store?.homes.first { $0.uniqueIdentifier == r.homeID }
@@ -1067,7 +1107,12 @@ final class AgentBridge {
 
     private func publish(_ store: HomeStore) throws {
         let homes = store.homes.map { AutomationInventory.configuration($0, metadataReadStatus: metadataReadStatus) }
-        try write(["version": 2, "active": true, "writesAllowed": writesAllowed, "capturedAt": isoNow(), "sessionID": sessionID.uuidString,
+        #if targetEnvironment(macCatalyst)
+        let mediaVersion = 1
+        #else
+        let mediaVersion = 0
+        #endif
+        try write(["version": 2, "macSceneMediaVersion": mediaVersion, "active": true, "writesAllowed": writesAllowed, "capturedAt": isoNow(), "sessionID": sessionID.uuidString,
                    "liveReadsSupported": true, "membershipWritesVersion": 1, "incrementalSceneWritesVersion": 1,
                    "nativeReferenceWritesVersion": 1, "booleanNormalizationVersion": 1, "migrationPlanVersion": 1,
                    "conditionNormalizationVersion": 1, "thresholdWritesVersion": 1, "structuralWritesVersion": 1, "backupConfigurationVersion": 3, "conditionDiagnosticsVersion": 1, "bridgeRemovalVersion": 1,

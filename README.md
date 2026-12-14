@@ -193,3 +193,12 @@ The exact-UUID `normalize_automation_conditions` operation and
 round-trip compatibility. New AND writes/appends avoid accumulating these wrappers.
 
 On the Mac, AltRainbow can stream an expiring color sample to the Office Orb during a connected write-enabled session. The local adapter resolves the fixed Office Orb and both protected-period switches, checks power and color through HomeKit, and records the original color before writing. Each frame receives its own result. Disconnecting ends the session. The adapter cannot turn the lamp on.
+
+## Apple TV scene audio on Mac
+
+Build 19 and client 1.8.0 show native playback targets separately from switches
+and other accessory settings. Running a local Mac inventory refreshes the dated
+audio section in scene details. The agent can preview and remove a single
+Apple TV Pause through Apple Home, subject to exact identity, backup and
+read-back checks. Music content and group editing remain unavailable.
+See [Mac media inspection and removal](docs/USB_AGENT.md#mac-scene-media-in-build-19-and-client-180).

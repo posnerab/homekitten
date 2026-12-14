@@ -78,7 +78,7 @@ class BackupStore:
                   "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                   "label": label, "inventory": inventory, "request": request,
                   "status": "prepared", "limitations": [
-                      "Public HomeKit configuration only; no pairing keys, users, shortcut or audio internals.",
+                      "Mac media inspection can include playback targets and state. No pairing keys, users, shortcut internals or audio archives.",
                       "Accessory values are cached unless a separate fresh read is recorded.",
                       "Recovery requires the same Home and client UUIDs; no whole-Home recreation."]}
         self.write(record)
@@ -124,6 +124,8 @@ def scalar(value):
 
 
 def actions(scene):
+    if scene.get("nativeMediaActions") or scene.get("mediaStatus", "matched") != "matched":
+        raise ValueError("Native or unverified scene actions cannot be restored by scalar replacement")
     if scene.get("type") != "HMActionSetTypeUserDefined" or not scene.get("actions"):
         raise ValueError("HomeKit-owned or zero-action scene: hidden shortcut/audio actions cannot be recovered")
     result = []
@@ -290,6 +292,8 @@ def scene_patch_recovery(saved, current, home, identifiers=None):
 
 
 def recovery_scope(request, identifier, inventory=None):
+    if request["operation"] == "remove_media_pause":
+        return {"state": "manual", "reason": "Re-add the recorded Apple TV and Pause Audio in Apple Home. Scalar recovery cannot recreate media."}
     if request["operation"] == "normalize_automation_conditions":
         return {"state": "manual", "reason": "Native AND regrouping preserves logic. The original native grouping is retained in the backup; generic declarative recovery cannot replay every native clause."}
     if request["operation"] == "remove_bridge":

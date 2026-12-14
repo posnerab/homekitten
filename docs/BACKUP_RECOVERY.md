@@ -162,3 +162,18 @@ Client 1.7.0 adds `service` recovery for `name` / `associatedServiceType` and nu
 threshold event recovery. Presence/time/custom rule limits otherwise remain.
 Controller source archives are private evidence, not an automatic restore source.
 See [the format and coverage](CONTROLLER_BACKUPS.md).
+
+## Native media evidence on Mac
+
+Build 19 and the local 1.8.0 client include the last observed native playback
+targets and state when available. No media archive or private pairing data is
+captured. The scene's separate `nativeMediaActions` list is outside scalar
+recovery. Replace-all recovery refuses known native media. Use a scoped
+`scene_patch` for unrelated scalar edits.
+
+A requested `remove_media_pause` saves the verified client backup and a signed
+app snapshot with a separate transaction-specific media record. Recovery is
+manual. Inspect the saved target and the current scene before re-adding the
+same Apple TV with Pause Audio in Apple Home. Never reconstruct the whole
+scene or replace it with the list of visible scalar actions. Follow the
+[Mac media procedure](USB_AGENT.md#removing-a-single-apple-tv-pause).

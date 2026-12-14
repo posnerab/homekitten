@@ -577,6 +577,9 @@ struct SceneDetailView: View {
                 if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
                 Button("Add Accessory Action") { showingAddAction = true }
             }
+            #if targetEnvironment(macCatalyst)
+            SceneMediaSection(home: home, scene: scene)
+            #endif
             ForEach(groupedActions) { group in
                 Section(group.name) {
                     ForEach(group.characteristics) { characteristicGroup in

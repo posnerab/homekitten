@@ -35,7 +35,28 @@ enum AutomationInventory {
         for scene in home.triggers.flatMap(\.actionSets) where actionSetIDs.insert(scene.uniqueIdentifier).inserted {
             actionSets.append(scene)
         }
-        let scenes = actionSets.map { AutomationInventory.actionSet($0) }
+        #if targetEnvironment(macCatalyst)
+        let index = SceneMedia.index()
+        #endif
+        let scenes = actionSets.map { scene in
+            #if targetEnvironment(macCatalyst)
+            var result = actionSet(scene)
+            let identity = SceneMedia.identity(home, scene)
+            result["nativeIdentity"] = identity
+            // Preserve the last observation in native backups and older inventory readers.
+            // The local client always obtains new evidence before any media operation.
+            if let index, let item = index.scenes[scene.uniqueIdentifier.uuidString],
+               item.homeID == home.uniqueIdentifier, item.nativeHomeID.uuidString == identity?["home"] as? String,
+               item.nativeSceneID.uuidString == identity?["scene"] as? String,
+               let data = try? JSONEncoder().encode(item.media),
+               let playback = try? JSONSerialization.jsonObject(with: data) {
+                result["lastMediaInspection"] = ["inspectedAt": index.inspectedAt, "actions": playback, "cached": true]
+            }
+            return result
+            #else
+            return actionSet(scene)
+            #endif
+        }
         let automations = home.triggers.map { AutomationInventory.trigger($0) }
         var allRooms = home.rooms
         let defaultRoom = home.roomForEntireHome()

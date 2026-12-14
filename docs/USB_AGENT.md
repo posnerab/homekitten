@@ -424,3 +424,60 @@ consumption, disable-edit-verify-enable and no-replay safeguards remain in effec
 Inventory's separate `conditionGroupingStatus` distinguishes grouping from missing
 reference diagnostics. AND condition writes/appends use the same normalization.
 See [Controller round trips](CONTROLLER_BACKUPS.md#controller-grouped-condition-round-trips-build-14--client-171).
+
+## Mac scene media in build 19 and client 1.8.0
+
+The Mac client can inspect native playback separately from public HomeKit
+actions. It matches the signed app’s native Home and scene UUIDs and every
+visible action UUID against a short, query-only read of the local Apple Home
+store. It never writes the store or reads playback archives. It does not ask
+for additional permissions. The signed app alone could not enumerate the
+media actions on macOS 27.2.1, even using the private manager configuration.
+
+Use the current local client with the installed app and active Agent Access.
+Reconnect an existing MCP client to discover the new operation and preview.
+A trusted SSH client might lack local store or Accessibility access.
+
+- Check `macSceneMediaVersion: 1`, `macMediaIndexAvailable: true` and the
+  selected scene's `mediaStatus: matched`. The original `actions` array still
+  contains public actions. `nativeMediaActions` contains native IDs, playback
+  state, target names, rooms and IDs, and flags for volume or content.
+- Missing fields, an unavailable store, an unmatched UUID or an incomplete
+  action list cannot establish that media is absent. A schema or OS change
+  can make inspection unavailable. Unknown states remain unknown.
+- Each successful local inventory refreshes the private media index in
+  `~/Library/Application Support/HomeKitten/SceneMedia`. Mac scene details,
+  native backups and `lastMediaInspection` can show that dated observation.
+  It may be stale. Never submit a media edit from cached data alone.
+
+### Removing a single Apple TV Pause
+
+1. Use `home_inventory` to identify the exact Home and user-defined scene.
+   Start Apple Home on the matching Home dashboard with no sheet open. Leave
+   it undisturbed during the operation. The Mac agent needs existing local
+   Accessibility access, the English Home UI and Xcode's Swift command.
+2. Call `home_media_pause_preview` with `homeID` and `objectID` (the scene
+   UUID). The CLI equivalent is `media-pause-preview request.json`. The helper
+   opens Edit Scene through the tile's context menu, verifies Pause Audio and
+   the selected Apple TV under its room, then cancels both sheets. No action
+   is toggled. A successful result contains the exact proposed `request`.
+3. Only for an explicitly requested removal, pass that request unchanged
+   to `home_change_execute` or `submit`. It contains `remove_media_pause`,
+   the two public IDs, native `mediaActionID` and `mediaAccessoryID`, and a
+   `mediaPlanToken` bound to the session, scene, media, actions and attached
+   automation IDs. The normal write-enabled session and verified backups
+   apply. No other change fields are accepted.
+4. Retrieve the original transaction with `home_change_result` or `result`.
+   Reinspect the scene independently. An interrupted or unverified save must
+   never be retried automatically. The transaction UUID is the backup ID.
+
+Removal supports one Home, one Apple TV in the target room with the standard
+Apple TV tile name, one Pause without volume or content, and at least one
+remaining scalar action. The scene tile, room and picker must be accessible.
+Grouped destinations, playback content, ambiguous targets, hidden additional
+actions and unsupported layouts are rejected. The signed app holds its write
+queue and saves the original evidence. The local agent rechecks authorization
+and native membership before deselecting the TV and again before saving. It
+compares the remaining editor tiles and requires fresh public and native
+read-back including retained action IDs, values and scene links. No scene
+is run. This operation cannot create media or edit playback content.

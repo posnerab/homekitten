@@ -110,7 +110,7 @@ class AgentTests(unittest.TestCase):
         client = agent.Client("device")
         with self.assertRaises(ValueError):
             client.submit({"operation": "approve"})
-        self.assertEqual([t["name"] for t in agent.tool_definitions()], ["home_inventory", "home_change_execute", "home_change_result", "home_read_characteristics", "home_read_result", "home_backup_create", "home_backup_list", "home_restore_preview", "home_restore_apply", "home_migration_plan"])
+        self.assertEqual([t["name"] for t in agent.tool_definitions()], ["home_inventory", "home_change_execute", "home_change_result", "home_read_characteristics", "home_read_result", "home_backup_create", "home_backup_list", "home_restore_preview", "home_restore_apply", "home_migration_plan", "home_media_pause_preview"])
 
     def test_read_only_session_cannot_send_changes(self):
         client = agent.Client("device")

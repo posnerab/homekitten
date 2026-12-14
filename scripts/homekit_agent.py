@@ -21,11 +21,12 @@ import uuid
 
 # Also support importing this client by file path in tests and host launchers.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import homekit_media as media
 from homekit_backup import BackupStore, plan as recovery_plan, restore as recovery_restore, recovery_scope
 from homekit_migration import migration_plan, characteristics, normalize
 
 BUNDLE = "abie.ios.homekitten"
-OPERATIONS = ["rename_accessory", "set_characteristic", "create_scene", "update_scene",
+OPERATIONS = [media.OPERATION, "rename_accessory", "set_characteristic", "create_scene", "update_scene",
               "rename_scene", "run_scene", "delete_scene", "delete_automation", "create_timer", "create_event_automation", "update_automation", "create_room", "assign_accessory", "create_group", "update_group", "create_zone", "update_zone", "rename_room", "patch_scene", "remap_automation_references", "remove_bridge", "rename_service", "set_service_type", "delete_room", "delete_group", "delete_zone", "normalize_automation_conditions"]
 
 
@@ -188,6 +189,10 @@ def normalize_request(request, inventory):
     homes = [h for h in inventory.get("homes", []) if h["id"].upper() == request["homeID"]]
     if not homes: return  # Older unit fixtures; the app always resolves the exact Home UUID.
     home = homes[0]; chars = characteristics(home)
+    if request["operation"] == "update_scene" and inventory.get("macSceneMediaVersion"):
+        scene = media.find(home["scenes"], request["objectID"])
+        if scene.get("mediaStatus") != "matched" or scene.get("nativeMediaActions") != []:
+            raise ValueError("Scene media present or unverified. Use patch_scene to preserve hidden actions.")
     if request["operation"] == "remove_bridge":
         if not any(a["id"] == request["objectID"] for a in home["accessories"]):
             raise ValueError("Bridge UUID not found in this Home")
@@ -267,6 +272,7 @@ class Client:
             item["characteristicID"] = str(uuid.UUID(item["characteristicID"])).upper()
         if "sceneIDs" in request:
             request["sceneIDs"] = [str(uuid.UUID(value)).upper() for value in request["sceneIDs"]]
+        media.validate_fields(request)
         validate_automation_rules(request)
         validate_extension(request)
         request["id"] = str(uuid.uuid4()).upper()
@@ -292,6 +298,10 @@ class Client:
         capability = EXTENSION_CAPABILITIES.get(request["operation"])
         if capability and inventory.get(capability, 0) < 1:
             raise RuntimeError("Install the signed HomeKitten app with " + capability)
+        if request["operation"] == media.OPERATION:
+            if not isinstance(self, LocalClient) or self.directory != media.BRIDGE.resolve():
+                raise ValueError("Media removal requires the installed signed local Mac bridge")
+            media.validate(inventory, request)
         normalize_request(request, inventory)
         request["sessionID"] = inventory["sessionID"]
         encoded = json.dumps(request, allow_nan=False).encode()
@@ -332,6 +342,11 @@ class Client:
         except (OSError, RuntimeError) as error:
             raise RuntimeError("Request transferred but receipt update failed; retrieve transaction " + request["id"] +
                                "; backupID is the same UUID. Do not replay.") from error
+        if request["operation"] == media.OPERATION:
+            try:
+                media.run_transaction(self, request, inventory)
+            except (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                raise RuntimeError(f"Media transaction {request['id']}. {error} Retrieve the existing result. Do not replay.") from error
         return {"id": request["id"], "state": "submitted", "backupID": backup["id"],
                 "backupPath": backup["path"], "recovery": recovery_status, "message": "Queued for automatic execution in the authorized session; use home_change_result to retrieve the outcome."}
 
@@ -385,6 +400,12 @@ class LocalClient(Client):
     """Use the running signed Mac app's private bridge directory."""
     def __init__(self, directory):
         self.directory = pathlib.Path(directory).expanduser().resolve()
+
+    def inventory(self):
+        inventory = super().inventory()
+        if sys.platform == "darwin" and self.directory == media.BRIDGE.resolve():
+            media.enrich(inventory)
+        return inventory
 
     def transfer(self, direction, source, destination):
         relative = str(source if direction == "from" else destination)
@@ -444,12 +465,15 @@ def tool_definitions():
             "kind": {"enum": ["all", "any", "not"]}, "children": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/condition"}}}}
     ]}
     definitions = [
-        {"name": "home_inventory", "description": "Read current HomeKit configuration with UUIDs, automation events, predicate conditions, timing/recurrence rules, and attached actions. Unsupported public-API details are marked. Characteristic values are cached, not fresh sensor reads.",
+        {"name": "home_inventory", "description": "Read current HomeKit configuration with UUIDs, automation events, predicate conditions, timing/recurrence rules, and attached actions. Mac nativeMediaActions are separate from scalar actions. Check mediaStatus before assuming coverage. Characteristic values are cached, not fresh sensor reads.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-        {"name": "home_change_execute", "description": "Execute one HomeKit change automatically in a app-authorized connection session. A durable checksum-verified inventory backup and write-ahead receipt are required before submission; returns backupID and recovery assessment. update_scene replaces ALL existing scene actions. create_timer and create_event_automation default to disabled. Event/condition arrays replace existing rules; conditions are declarative all/any/not/characteristic/presence/before_time/after_time trees. additionalConditions ANDs with the existing native predicate without reconstructing or dropping any clause. Updates disable the automation while editing; failures may leave it disabled. delete_scene and delete_automation require objectID and accept no other change fields. Deletion is permanent and backed up first. Automation deletion keeps shared scenes; its HomeKit-owned actions belong to the deleted rule. Scenes referenced by any automation or owned by HomeKit cannot be deleted. normalize_automation_conditions flattens redundant native AND groups while preserving characteristic identity/value pairs, OR/NOT and all native clauses; accepts only target UUID. rename_service changes one exact service name; set_service_type changes switch/outlet presentation. delete_room, delete_group and delete_zone require an empty unreferenced object and never cascade. remove_bridge requires complete bridgedAccessoryIDs and auditedOpaqueSceneIDs lists, rejects remaining scene/group/native-rule references, and permanently removes the bridge pairing and children without an automatic inverse.",
+        {"name": "home_change_execute", "description": "Execute one HomeKit change automatically in a app-authorized connection session. A durable checksum-verified inventory backup and write-ahead receipt are required before submission; returns backupID and recovery assessment. update_scene replaces scalar actions and blocks known Mac media. remove_media_pause requires the exact request from home_media_pause_preview. Never use scalar removal for media. create_timer and create_event_automation default to disabled. Event/condition arrays replace existing rules; conditions are declarative all/any/not/characteristic/presence/before_time/after_time trees. additionalConditions ANDs with the existing native predicate without reconstructing or dropping any clause. Updates disable the automation while editing; failures may leave it disabled. delete_scene and delete_automation require objectID and accept no other change fields. Deletion is permanent and backed up first. Automation deletion keeps shared scenes; its HomeKit-owned actions belong to the deleted rule. Scenes referenced by any automation or owned by HomeKit cannot be deleted. normalize_automation_conditions flattens redundant native AND groups while preserving characteristic identity/value pairs, OR/NOT and all native clauses; accepts only target UUID. rename_service changes one exact service name; set_service_type changes switch/outlet presentation. delete_room, delete_group and delete_zone require an empty unreferenced object and never cascade. remove_bridge requires complete bridgedAccessoryIDs and auditedOpaqueSceneIDs lists, rejects remaining scene/group/native-rule references, and permanently removes the bridge pairing and children without an automatic inverse.",
          "inputSchema": {"type": "object", "required": ["operation", "homeID"],
                          "additionalProperties": False, "$defs": {"condition": condition}, "properties": {
                              "operation": {"type": "string", "enum": OPERATIONS},
+                             "mediaActionID": {"type": "string", "format": "uuid"},
+                             "mediaAccessoryID": {"type": "string", "format": "uuid"},
+                             "mediaPlanToken": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                              "associatedServiceType": {"type": "string", "description": "set_service_type only: fan/lightbulb/outlet service type UUID, or empty string to clear"},
                              "homeID": {"type": "string", "format": "uuid"},
                              "objectID": {"type": "string", "format": "uuid"},
@@ -505,13 +529,18 @@ def tool_definitions():
     definitions.append({"name": "home_migration_plan", "description": "Read-only hardware-identity and service/characteristic compatibility audit with add-first requests for rooms, groups and scalar scene patches. Audits native rule and hidden references; never authorizes retirement or physical parity.", "annotations": {"readOnlyHint": True},
                         "inputSchema": {"type": "object", "additionalProperties": False, "required": ["homeID", "pairs"], "properties": {"homeID": {"type": "string", "format": "uuid"},
                             "pairs": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "object", "additionalProperties": False, "required": ["sourceID", "targetID"], "properties": {"sourceID": {"type": "string", "format": "uuid"}, "targetID": {"type": "string", "format": "uuid"}}}}}}})
+    definitions.append({"name": "home_media_pause_preview",
+                        "description": "Mac only. Inspect a single Apple TV Pause in the Home editor and cancel without saving. Returns the exact guarded removal request. Start on the matching Home dashboard.",
+                        "annotations": {"readOnlyHint": True},
+                        "inputSchema": {"type": "object", "additionalProperties": False, "required": ["homeID", "objectID"],
+                                        "properties": {k: {"type": "string", "format": "uuid"} for k in ("homeID", "objectID")}}})
     return definitions
 
 
 def dispatch(client, method, params):
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "homekitten-usb", "version": "1.7.1"}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "homekitten-usb", "version": "1.8.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -538,6 +567,8 @@ def dispatch(client, method, params):
                 result = recovery_plan(BackupStore(), client, **args)
             elif name == "home_restore_apply":
                 result = recovery_restore(BackupStore(), client, args)
+            elif name == "home_media_pause_preview":
+                result = media.preview(client, **args)
             elif name == "home_migration_plan":
                 result = migration_plan(client.inventory(), **args)
             else:
@@ -577,6 +608,7 @@ def main():
         commands.add_parser(command).add_argument("request", type=pathlib.Path)
     commands.add_parser("submit").add_argument("request", type=pathlib.Path)
     commands.add_parser("result").add_argument("id")
+    commands.add_parser("media-pause-preview").add_argument("request", type=pathlib.Path)
     commands.add_parser("migration-plan").add_argument("request", type=pathlib.Path)
     commands.add_parser("read").add_argument("request", type=pathlib.Path)
     commands.add_parser("read-result").add_argument("id")
@@ -598,6 +630,8 @@ def main():
             result = recovery_restore(BackupStore(), client, json.loads(args.request.read_text()))
         elif args.command == "submit":
             result = client.submit(json.loads(args.request.read_text()))
+        elif args.command == "media-pause-preview":
+            result = media.preview(client, **json.loads(args.request.read_text()))
         elif args.command == "migration-plan":
             result = migration_plan(client.inventory(), **json.loads(args.request.read_text()))
         elif args.command == "read":

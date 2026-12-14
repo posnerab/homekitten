@@ -94,6 +94,9 @@ struct BackupAutomation: Codable, Identifiable, Sendable {
 @MainActor
 enum HomeBackupService {
     static func makeBackup(home: HMHome) throws -> HomeBackup {
+        #if targetEnvironment(macCatalyst)
+        let mediaCounts = SceneMedia.index()?.scenes.mapValues { $0.media.count } ?? [:]
+        #endif
         let bridgeByAccessoryID = Dictionary(uniqueKeysWithValues: home.accessories.flatMap { bridge in
             bridge.bridgedAccessories.map { child in (child.uniqueIdentifier, bridge) }
         })
@@ -120,7 +123,11 @@ enum HomeBackupService {
                     return BackupSceneAction(accessoryID: accessory.uniqueIdentifier, serviceID: service.uniqueIdentifier,
                                              characteristicID: action.characteristic.uniqueIdentifier, value: value)
                 }
-                return BackupScene(id: scene.uniqueIdentifier, name: scene.name, actions: actions, unsupportedActionCount: scene.actions.count - actions.count)
+                var unsupported = scene.actions.count - actions.count
+                #if targetEnvironment(macCatalyst)
+                unsupported += mediaCounts[scene.uniqueIdentifier.uuidString] ?? 0
+                #endif
+                return BackupScene(id: scene.uniqueIdentifier, name: scene.name, actions: actions, unsupportedActionCount: unsupported)
             }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending },
             groups: home.serviceGroups.map { group in
                 BackupGroup(id: group.uniqueIdentifier, name: group.name, services: group.services.compactMap { service in
@@ -208,6 +215,9 @@ enum HomeBackupService {
               scene.actionSetType == HMActionSetTypeUserDefined,
               item.unsupportedActionCount == 0, !item.actions.isEmpty,
               scene.actions.allSatisfy({ $0 is HMCharacteristicWriteAction<NSCopying> }) else { throw RestoreError.incompleteScene }
+        #if targetEnvironment(macCatalyst)
+        guard !SceneMedia.hasMedia(home, scene) else { throw RestoreError.incompleteScene }
+        #endif
         // Resolve the complete backup before the first removal. No silent skip or name match.
         let actions = try item.actions.map { action -> HMCharacteristicWriteAction<NSCopying> in
             guard let c = characteristic(action, in: home), c.properties.contains(HMCharacteristicPropertyWritable) else { throw RestoreError.missingReference }
