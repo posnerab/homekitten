@@ -118,6 +118,38 @@ A failed or interrupted deletion must be inspected before retrying. Existing MCP
 connections must reconnect to discover the new operation enum. Pairing and
 standalone accessory/Home/user deletion remain unavailable; guarded empty room/group/zone deletion is documented below.
 
+### Clone a selected-person arrival or departure on Mac
+
+Build 21 and client 1.9 expose `presenceCloneVersion: 1` on the Mac bridge.
+Use `create_event_automation` with a new name, explicit sceneIDs, enabled false,
+and exactly one start event. Supply the original automation ID and its start
+event ID from a fresh inventory of the same Home.
+
+```json
+{"kind":"clone_presence","sourceAutomationID":"<automation UUID>","sourceEventID":"<event UUID>","presenceEvent":"every_exit"}
+```
+
+The source must use `customUsers` and match the requested direction
+(`every_exit` or `every_entry`). The event follows the selection currently on
+the source. Editing people in Apple Home can retain the original event UUID.
+Conditions, scenes, end events and schedule are separate inputs. No source
+automation is edited. A successful creation remains disabled. Inspect the saved
+rule, then use a separate enabled-state update when appropriate.
+
+Public HomeKit copies can silently lose the people while retaining the custom
+scope. The private Catalyst build reads the event relationship by native Home
+and event UUID from the local Home store in read-only mode. It checks the
+serialized selection. The local client supplies member UUIDs only in the
+private bridge request and compares the saved relationship with the source on
+result retrieval. Require `selectionVerified: true` before enabling. An
+`unverified` result can be checked again with the same transaction ID.
+No user identifiers are accepted from the MCP caller or added to inventory. This depends on private selectors and a known Core Data
+schema. Missing access, empty selections, guest relationships or incompatible
+OS versions can block cloning. On failure after creation inspect the reported
+UUID for a disabled partial automation before any cleanup. Never replay a
+submission or substitute a household trigger. The paired iOS bridge and backup
+restore do not implement this extension.
+
 ### Event automation writes
 
 Inventory advertises `automationWritesVersion: 1`; clients reject rule writes to

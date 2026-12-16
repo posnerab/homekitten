@@ -153,6 +153,14 @@ enum AutomationInventory {
                 "type": scene.actionSetType, "actions": actions]
     }
 
+    #if targetEnvironment(macCatalyst)
+    static func nativePresenceID(_ event: HMPresenceEvent) -> String? {
+        let selector = NSSelectorFromString("uuid")
+        guard event.responds(to: selector) else { return nil }
+        return (event.perform(selector)?.takeUnretainedValue() as? NSUUID)?.uuidString
+    }
+    #endif
+
     static func event(_ event: HMEvent) -> [String: Any] {
         var result: [String: Any] = ["id": event.uniqueIdentifier.uuidString, "kind": String(describing: type(of: event))]
         switch event {
@@ -177,7 +185,12 @@ enum AutomationInventory {
             result["presenceUserTypeRawValue"] = presence.presenceUserType.rawValue
             result["presenceEventType"] = presenceType(presence.presenceEventType)
             result["presenceUserType"] = presenceUserType(presence.presenceUserType)
-            if presence.presenceUserType == .customUsers { result["customUsersStatus"] = "notExposedByPublicAPI" }
+            if presence.presenceUserType == .customUsers {
+                result["customUsersStatus"] = "notExposedByPublicAPI"
+                #if targetEnvironment(macCatalyst)
+                result["nativeEventID"] = nativePresenceID(presence)
+                #endif
+            }
         case let location as HMLocationEvent:
             if let region = location.region {
                 var data: [String: Any] = ["identifier": region.identifier, "notifyOnEntry": region.notifyOnEntry,

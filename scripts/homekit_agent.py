@@ -7,6 +7,8 @@ MCP uses newline-delimited JSON-RPC on stdin/stdout. Device diagnostics never
 appear on protocol stdout. The app grants write access for its remembered connection.
 """
 import argparse
+import contextlib
+import sqlite3
 import datetime
 import json
 import math
@@ -33,6 +35,44 @@ OPERATIONS = [media.OPERATION, "rename_accessory", "set_characteristic", "create
 RULE_FIELDS = {"events", "endEvents", "conditions", "additionalConditions", "clearConditions", "recurrenceWeekdays", "executeOnce"}
 TIME_CONDITIONS = ("before_time", "after_time")
 COMPARISONS = ["equal", "not_equal", "less_than", "greater_than", "at_most", "at_least"]
+
+
+def selected_members(event, database=None):
+    """Read only the exact native event. Unsupported schemas and guest lists fail closed."""
+    native = uuid.UUID(event["nativeEventID"])
+    direction = {"everyExit": "HMPresenceTypeUsersNotAtHome", "everyEntry": "HMPresenceTypeUsersAtHome"}
+    try:
+        with contextlib.closing(sqlite3.connect((database or media.DATABASE).as_uri() + "?mode=ro",
+                                                uri=True, timeout=0.3)) as db:
+            rows = db.execute("""
+                SELECT u.ZMODELID
+                FROM ZMKFEVENT e JOIN ZMKFTRIGGER t ON t.Z_PK=e.ZTRIGGER
+                LEFT JOIN Z_99USERS_ r ON r.Z_99PRESENCEEVENTS_1=e.Z_PK
+                LEFT JOIN ZMKFUSER u ON u.Z_PK=r.Z_146USERS_1 AND u.ZHOME=t.ZHOME
+                WHERE e.ZMODELID=? AND e.ZUSER IS NULL AND e.ZACTIVATION=1 AND e.ZPRESENCETYPE=?
+                AND NOT EXISTS (SELECT 1 FROM Z_102PRESENCEEVENTS_ g WHERE g.Z_99PRESENCEEVENTS_=e.Z_PK)
+                """, (native.bytes, direction[event["presenceEventType"]])).fetchall()
+    except sqlite3.Error as error:
+        raise RuntimeError("Cannot verify selected people in the Mac Home store") from error
+    if not rows or any(not isinstance(row[0], bytes) or len(row[0]) != 16 for row in rows):
+        raise ValueError("Missing or unsupported presence selection")
+    return sorted(str(uuid.UUID(bytes=row[0])).upper() for row in rows)
+
+
+def verify_presence_copy(inventory, request, message):
+    spec = request["events"][0]
+    saved_id = str(uuid.UUID(message.split("Event automation saved: ")[-1])).upper()
+    home, = [h for h in inventory["homes"] if h["id"] == request["homeID"]]
+    rules = {a["id"]: a for a in home["automations"]}
+    saved = rules[saved_id]
+    original, = [e for e in rules[spec["sourceAutomationID"]]["events"] if e["id"] == spec["sourceEventID"]]
+    copy, = saved["events"]
+    expected = {"every_exit": "everyExit", "every_entry": "everyEntry"}[spec["presenceEvent"]]
+    if (saved["enabled"] is not False or set(saved["sceneIDs"]) != set(request["sceneIDs"])
+            or original["nativeEventID"] == copy["nativeEventID"]
+            or any(e["presenceUserType"] != "customUsers" or e["presenceEventType"] != expected for e in (original, copy))
+            or selected_members(original) != selected_members(copy)):
+        raise ValueError("Presence clone does not match source")
 
 
 def validate_automation_rules(request):
@@ -67,6 +107,7 @@ def validate_automation_rules(request):
             kind = event.get("kind")
             allowed = {"threshold": {"kind", "characteristicID", "minValue", "maxValue"}, "characteristic": {"kind", "characteristicID", "value"}, "calendar": {"kind", "hour", "minute"},
                        "significant_time": {"kind", "significantEvent", "offsetMinutes"}, "presence": {"kind", "presenceEvent", "presenceUser"},
+                       "clone_presence": {"kind", "sourceAutomationID", "sourceEventID", "presenceEvent"},
                        "duration": {"kind", "durationSeconds"}}.get(kind)
             if allowed is None or not set(event) <= allowed:
                 raise ValueError("Unsupported event kind/fields")
@@ -85,6 +126,12 @@ def validate_automation_rules(request):
             elif kind == "significant_time":
                 if event.get("significantEvent") not in ("sunrise", "sunset") or type(event.get("offsetMinutes", 0)) is not int or not -720 <= event.get("offsetMinutes", 0) <= 720:
                     raise ValueError("Invalid significant time event")
+            elif kind == "clone_presence":
+                if (request["operation"] != "create_event_automation" or field != "events" or len(events) != 1
+                        or request.get("enabled", False) is not False or event.get("presenceEvent") not in ("every_exit", "every_entry")):
+                    raise ValueError("Clone a single custom arrival or departure into a new disabled automation only")
+                for key in ("sourceAutomationID", "sourceEventID"):
+                    event[key] = str(uuid.UUID(str(event.get(key)))).upper()
             elif kind == "presence":
                 if event.get("presenceEvent") not in ("first_entry", "last_exit", "every_entry") or event.get("presenceUser", "home_users") not in ("home_users", "current_user"):
                     raise ValueError("Invalid presence event")
@@ -279,6 +326,18 @@ class Client:
         inventory = self.inventory()
         if not inventory.get("writesAllowed"):
             raise RuntimeError("Read-only session. Reconnect in HomeKitten with changes allowed.")
+        wire = None
+        for event in request.get("events", []):
+            if event["kind"] == "clone_presence":
+                if inventory.get("presenceCloneVersion", 0) < 1:
+                    raise RuntimeError("Install HomeKitten with presenceCloneVersion support")
+                expected = {"every_exit": "everyExit", "every_entry": "everyEntry"}[event["presenceEvent"]]
+                source, = [e for h in inventory["homes"] if h["id"] == request["homeID"]
+                           for a in h["automations"] if a["id"] == event["sourceAutomationID"]
+                           for e in a.get("events") or [] if e.get("id") == event["sourceEventID"]
+                           and e.get("presenceUserType") == "customUsers" and e.get("presenceEventType") == expected
+                           and e.get("nativeEventID")]
+                wire = dict(event, nativeSourceID=source["nativeEventID"], selectedMemberIDs=selected_members(source))
         if (request["operation"] == "create_event_automation" or any(key in request for key in RULE_FIELDS)) and inventory.get("automationWritesVersion", 0) < 1:
             raise RuntimeError("This app build does not support event automation writes; install the updated HomeKitten app.")
         if request["operation"] in ("delete_scene", "delete_automation") and inventory.get("deletionWritesVersion", 0) < 1:
@@ -304,7 +363,9 @@ class Client:
             media.preflight(inventory, request)
         normalize_request(request, inventory)
         request["sessionID"] = inventory["sessionID"]
-        encoded = json.dumps(request, allow_nan=False).encode()
+        # Keep native member references in the local bridge envelope only.
+        envelope = dict(request, events=[wire]) if wire else request
+        encoded = json.dumps(envelope, allow_nan=False).encode()
         if len(encoded) > 65536:
             raise ValueError("Request too large")
         store = BackupStore()
@@ -357,6 +418,22 @@ class Client:
             store = BackupStore()
             if store.path(transaction).exists():
                 record = store.load(transaction)
+                request = record.get("request") or {}
+                if (result.get("state") == "completed" and request.get("events")
+                        and request["events"][0].get("kind") == "clone_presence"):
+                    if (record.get("outcome") or {}).get("selectionVerified"):
+                        return record["outcome"]
+                    for attempt in range(5):
+                        try:
+                            verify_presence_copy(self.inventory(), request, result["message"])
+                            result["selectionVerified"] = True
+                            break
+                        except (ValueError, KeyError, TypeError, RuntimeError):
+                            if attempt == 4:
+                                result.update(state="unverified", selectionVerified=False,
+                                              message=result["message"] + ". Selection unverified. Inspect before enabling. Do not replay.")
+                            else:
+                                time.sleep(0.5)
                 record["status"] = result.get("state", "unknown")
                 record["outcome"] = result
                 store.write(record)
@@ -447,6 +524,10 @@ def tool_definitions():
             "kind": {"const": "significant_time"}, "significantEvent": {"enum": ["sunrise", "sunset"]}, "offsetMinutes": {"type": "integer", "minimum": -720, "maximum": 720}}},
         {"type": "object", "additionalProperties": False, "required": ["kind", "presenceEvent"], "properties": {
             "kind": {"const": "presence"}, "presenceEvent": {"enum": ["first_entry", "last_exit", "every_entry"]}, "presenceUser": {"enum": ["home_users", "current_user"]}}},
+        {"type": "object", "additionalProperties": False, "required": ["kind", "sourceAutomationID", "sourceEventID", "presenceEvent"],
+         "description": "Copy one custom-user start event into a new disabled automation. Verify selected people before enabling.",
+         "properties": {"kind": {"const": "clone_presence"}, "sourceAutomationID": {"type": "string", "format": "uuid"},
+                        "sourceEventID": {"type": "string", "format": "uuid"}, "presenceEvent": {"enum": ["every_exit", "every_entry"]}}},
         {"type": "object", "additionalProperties": False, "required": ["kind", "durationSeconds"], "properties": {
             "kind": {"const": "duration"}, "durationSeconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400}}}
     ]}
@@ -540,7 +621,7 @@ def tool_definitions():
 def dispatch(client, method, params):
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "homekitten-usb", "version": "1.8.1"}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "homekitten-usb", "version": "1.9.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":

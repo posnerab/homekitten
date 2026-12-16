@@ -21,6 +21,83 @@ class AgentTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
+    def test_presence_clone_submission(self):
+        home, source, event, scene = [str(uuid.uuid4()).upper() for _ in range(4)]
+        native, member = [str(uuid.uuid4()).upper() for _ in range(2)]
+        start = {"id": event, "nativeEventID": native, "presenceUserType": "customUsers", "presenceEventType": "everyExit"}
+        inventory = {"writesAllowed": True, "sessionID": "live", "automationWritesVersion": 2,
+                     "presenceCloneVersion": 1, "homes": [{"id": home, "accessories": [], "automations": [{"id": source, "events": [start]}]}]}
+        spec = {"kind": "clone_presence", "sourceAutomationID": source.lower(),
+                "sourceEventID": event.lower(), "presenceEvent": "every_exit"}
+        request = {"operation": "create_event_automation", "homeID": home, "name": "Copy",
+                   "events": [spec], "sceneIDs": [scene]}
+        client = agent.Client("device")
+        captured = []
+        def transfer(direction, path, destination):
+            captured.append(json.loads(pathlib.Path(path).read_text()))
+        with patch.object(client, "inventory", return_value=inventory), patch.object(client, "transfer", side_effect=transfer), \
+                patch.object(agent, "selected_members", return_value=[member]):
+            for bad in ({"enabled": True}, {"operation": "update_automation", "objectID": source},
+                        {"endEvents": [spec]}, {"events": [spec, spec]}, {"homeID": scene},
+                        *({"events": [dict(spec, **fields)]} for fields in (
+                            {"sourceEventID": source}, {"sourceAutomationID": event}, {"sourceEventID": None},
+                            {"presenceEvent": "every_entry"}, {"presenceUser": "home_users"}, {"selectedMemberIDs": [scene]}))):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    client.submit(dict(request, **bad))
+            with patch.dict(inventory, presenceCloneVersion=0), self.assertRaises(RuntimeError):
+                client.submit(request)
+            with patch.dict(start, presenceUserType="homeUsers"), self.assertRaises(ValueError):
+                client.submit(request)
+            self.assertEqual(captured, [])
+            receipt = client.submit(request)
+            self.assertEqual(receipt["state"], "submitted")
+            self.assertNotIn(member, json.dumps(agent.BackupStore().load(receipt["id"])))
+            self.assertEqual(captured[0]["events"], [dict(spec, sourceAutomationID=source, sourceEventID=event,
+                                                       nativeSourceID=native, selectedMemberIDs=[member])])
+            saved = str(uuid.uuid4()).upper()
+            saved_event = dict(start, nativeEventID=str(uuid.uuid4()))
+            inventory["homes"][0]["automations"].append({"id": saved, "enabled": False, "sceneIDs": [scene],
+                                                       "events": [saved_event]})
+            message = "Event automation saved: " + saved
+            agent.verify_presence_copy(inventory, captured[0], message)
+            with patch.object(agent, "selected_members", side_effect=[[member], [scene]]), self.assertRaises(ValueError):
+                agent.verify_presence_copy(inventory, captured[0], message)
+            with patch.object(client, "read", return_value={"state": "completed", "message": message}):
+                self.assertTrue(client.result(receipt["id"])["selectionVerified"])
+            with patch.dict(start, presenceEventType="everyEntry"):
+                client.submit(dict(request, enabled=False, events=[dict(spec, presenceEvent="every_entry")]))
+            self.assertFalse(captured[1]["enabled"])
+        self.assertIn("clone_presence", json.dumps(agent.tool_definitions()))
+
+    def test_presence_members_are_exact_and_nonempty(self):
+        database = agent.BackupStore().directory / "fixture.sqlite"
+        event, other, member = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        spec = {"nativeEventID": str(event), "presenceEventType": "everyExit"}
+        db = agent.sqlite3.connect(database)
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE ZMKFEVENT (Z_PK, ZTRIGGER, ZMODELID, ZUSER, ZACTIVATION, ZPRESENCETYPE);
+            CREATE TABLE ZMKFTRIGGER (Z_PK, ZHOME);
+            CREATE TABLE ZMKFUSER (Z_PK, ZHOME, ZMODELID);
+            CREATE TABLE Z_99USERS_ (Z_99PRESENCEEVENTS_1, Z_146USERS_1);
+            CREATE TABLE Z_102PRESENCEEVENTS_ (Z_99PRESENCEEVENTS_);
+            INSERT INTO ZMKFTRIGGER VALUES (2, 1);
+            INSERT INTO Z_99USERS_ VALUES (5, 3);
+        """)
+        db.execute("INSERT INTO ZMKFEVENT VALUES (5,2,?,NULL,1,'HMPresenceTypeUsersNotAtHome')", (event.bytes,))
+        db.execute("INSERT INTO ZMKFUSER VALUES (3,1,?)", (member.bytes,))
+        db.commit()
+        self.assertEqual(agent.selected_members(spec, database), [str(member).upper()])
+        for invalid in (dict(spec, nativeEventID=str(other)), dict(spec, presenceEventType="everyEntry")):
+            with self.assertRaises(ValueError):
+                agent.selected_members(invalid, database)
+        for sql in ("INSERT INTO Z_102PRESENCEEVENTS_ VALUES(5)",
+                    "DELETE FROM Z_102PRESENCEEVENTS_; UPDATE ZMKFUSER SET ZHOME=4",
+                    "DELETE FROM Z_99USERS_"):
+            db.executescript(sql)
+            with self.assertRaises(ValueError):
+                agent.selected_members(spec, database)
+
     def test_inventory_rejects_stale_or_disconnected(self):
         client = agent.Client("device")
         for record in [

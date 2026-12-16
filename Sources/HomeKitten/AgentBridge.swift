@@ -2,7 +2,6 @@ import Foundation
 import SwiftUI
 import UIKit
 @preconcurrency import HomeKit
-
 // The paired-device file service is the transport. No network listener or token.
 enum AgentValue: Codable, Sendable, Equatable {
     case bool(Bool), number(Double), string(String)
@@ -56,6 +55,10 @@ struct AgentEvent: Codable, Sendable, Equatable {
     let presenceEvent: String?
     let presenceUser: String?
     let durationSeconds: Double?
+    var sourceAutomationID: UUID? = nil
+    var sourceEventID: UUID? = nil
+    var nativeSourceID: UUID? = nil
+    var selectedMemberIDs: [UUID]? = nil
     var minValue: Double? = nil
     var maxValue: Double? = nil
 }
@@ -421,6 +424,24 @@ final class AgentBridge {
         guard specs.enumerated().allSatisfy({ index, item in !specs.prefix(index).contains(item) }) else { throw failure("Duplicate events") }
         return try specs.map { spec in
             switch spec.kind {
+            case "clone_presence":
+                #if targetEnvironment(macCatalyst)
+                guard !end, let source = try trigger(spec.sourceAutomationID, in: home) as? HMEventTrigger,
+                      let original = source.events.first(where: { $0.uniqueIdentifier == spec.sourceEventID }) as? HMPresenceEvent,
+                      original.presenceUserType == .customUsers,
+                      let expected = ["every_exit": HMPresenceEventType.everyExit, "every_entry": .everyEntry][spec.presenceEvent ?? ""],
+                      original.presenceEventType == expected,
+                      let nativeID = spec.nativeSourceID,
+                      AutomationInventory.nativePresenceID(original) == nativeID.uuidString,
+                      let users = spec.selectedMemberIDs, !users.isEmpty, Set(users).count == users.count,
+                      let copy = HKClonePresence(original, users), copy !== original,
+                      copy.presenceUserType == .customUsers, copy.presenceEventType == expected else {
+                    throw failure("Custom presence source changed or could not be copied")
+                }
+                return copy
+                #else
+                throw failure("Presence cloning requires the Mac bridge")
+                #endif
             case "threshold":
                 let c = try readableCharacteristic(spec.characteristicID, in: home, notifying: true)
                 guard spec.minValue != nil || spec.maxValue != nil else { throw failure("Threshold requires a lower and/or upper bound") }
@@ -515,6 +536,11 @@ final class AgentBridge {
             throw failure("conditions, additionalConditions and clearConditions are mutually exclusive")
         }
         if r.additionalConditions != nil && r.operation != "update_automation" { throw failure("additionalConditions requires update_automation") }
+        if r.events?.contains(where: { $0.kind == "clone_presence" }) == true {
+            guard r.operation == "create_event_automation", r.events?.count == 1, r.enabled != true else {
+                throw failure("Clone a single presence event into a new disabled automation only")
+            }
+        }
         if let events = r.events { _ = try makeEvents(events, home: home) }
         if let events = r.endEvents { _ = try makeEvents(events, home: home, end: true) }
         if let conditions = r.conditions { _ = try makeCondition(conditions, home: home) }
@@ -1108,15 +1134,15 @@ final class AgentBridge {
     private func publish(_ store: HomeStore) throws {
         let homes = store.homes.map { AutomationInventory.configuration($0, metadataReadStatus: metadataReadStatus) }
         #if targetEnvironment(macCatalyst)
-        let mediaVersion = 1
+        let mediaVersion = 1, cloneVersion = 1
         #else
-        let mediaVersion = 0
+        let mediaVersion = 0, cloneVersion = 0
         #endif
         try write(["version": 2, "macSceneMediaVersion": mediaVersion, "active": true, "writesAllowed": writesAllowed, "capturedAt": isoNow(), "sessionID": sessionID.uuidString,
                    "liveReadsSupported": true, "membershipWritesVersion": 1, "incrementalSceneWritesVersion": 1,
                    "nativeReferenceWritesVersion": 1, "booleanNormalizationVersion": 1, "migrationPlanVersion": 1,
                    "conditionNormalizationVersion": 1, "thresholdWritesVersion": 1, "structuralWritesVersion": 1, "backupConfigurationVersion": 3, "conditionDiagnosticsVersion": 1, "bridgeRemovalVersion": 1,
-                   "automationRulesVersion": 1, "automationWritesVersion": 2, "deletionWritesVersion": 1, "conditionCompositionVersion": 1, "timeConditionWritesVersion": 1, "automationRulesSource": "HomeKit public API",
+                   "presenceCloneVersion": cloneVersion, "automationRulesVersion": 1, "automationWritesVersion": 2, "deletionWritesVersion": 1, "conditionCompositionVersion": 1, "timeConditionWritesVersion": 1, "automationRulesSource": "HomeKit public API",
                    "valuesAreCached": true, "homes": homes], to: "inventory.json")
     }
     private func jsonValue(_ value: Any?) -> Any {
