@@ -13,7 +13,7 @@
 - (NSDictionary *)_serializeForAdd;
 @end
 
-static inline HMPresenceEvent * _Nullable HKClonePresence(HMPresenceEvent * _Nonnull original,
+static inline HMPresenceEvent * _Nullable HKSelectedPresence(HMPresenceEventType direction,
                                                           NSArray<NSUUID *> * _Nonnull users) {
     @try {
         if (!users.count || ![HMPresenceEvent instancesRespondToSelector:
@@ -25,7 +25,7 @@ static inline HMPresenceEvent * _Nullable HKClonePresence(HMPresenceEvent * _Non
         for (NSUUID *uuid in users) {
             [members addObject:[[HMUser alloc] initWithUserID:@"" name:@"" uuid:uuid home:nil]];
         }
-        HMPresenceEvent *event = [[HMPresenceEvent alloc] initWithPresenceEventType:original.presenceEventType
+        HMPresenceEvent *event = [[HMPresenceEvent alloc] initWithPresenceEventType:direction
             presenceUserType:HMPresenceEventUserTypeCustomUsers users:members];
         NSArray *encoded = [event _serializeForAdd][@"kPresenceEventUsers"];
         if (![encoded isKindOfClass:NSArray.class] || encoded.count != users.count ||

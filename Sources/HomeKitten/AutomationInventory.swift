@@ -67,9 +67,13 @@ enum AutomationInventory {
              "roomIDs": $0.rooms.map { $0.uniqueIdentifier.uuidString }]
         }
         let groups: [[String: Any]] = home.serviceGroups.map { ["id": $0.uniqueIdentifier.uuidString, "name": $0.name, "serviceIDs": $0.services.map { $0.uniqueIdentifier.uuidString }] }
-        return ["id": home.uniqueIdentifier.uuidString, "name": home.name, "isPrimary": home.isPrimary, "valuesAreCached": true, "source": "HomeKit public API", "rooms": rooms, "entireHomeRoomID": home.roomForEntireHome().uniqueIdentifier.uuidString, "groups": groups,
+        var result: [String: Any] = ["id": home.uniqueIdentifier.uuidString, "name": home.name, "isPrimary": home.isPrimary, "valuesAreCached": true, "source": "HomeKit public API", "rooms": rooms, "entireHomeRoomID": home.roomForEntireHome().uniqueIdentifier.uuidString, "groups": groups,
                 "zones": zones, "accessories": accessories, "scenes": scenes, "automations": automations,
                 "shortcutSceneReferences": shortcutSceneReferences(home)]
+        #if targetEnvironment(macCatalyst)
+        result["nativeHomeID"] = nativePresenceID(home)
+        #endif
+        return result
     }
 
     // Shortcuts uses HomeKit's native scene references, not the public API UUIDs.
@@ -154,7 +158,7 @@ enum AutomationInventory {
     }
 
     #if targetEnvironment(macCatalyst)
-    static func nativePresenceID(_ event: HMPresenceEvent) -> String? {
+    static func nativePresenceID(_ event: NSObject) -> String? {
         let selector = NSSelectorFromString("uuid")
         guard event.responds(to: selector) else { return nil }
         return (event.perform(selector)?.takeUnretainedValue() as? NSUUID)?.uuidString

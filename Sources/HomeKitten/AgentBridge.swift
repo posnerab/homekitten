@@ -58,6 +58,7 @@ struct AgentEvent: Codable, Sendable, Equatable {
     var sourceAutomationID: UUID? = nil
     var sourceEventID: UUID? = nil
     var nativeSourceID: UUID? = nil
+    var nativeHomeID: UUID? = nil
     var selectedMemberIDs: [UUID]? = nil
     var minValue: Double? = nil
     var maxValue: Double? = nil
@@ -424,23 +425,35 @@ final class AgentBridge {
         guard specs.enumerated().allSatisfy({ index, item in !specs.prefix(index).contains(item) }) else { throw failure("Duplicate events") }
         return try specs.map { spec in
             switch spec.kind {
-            case "clone_presence":
+            case "clone_presence", "person_presence":
                 #if targetEnvironment(macCatalyst)
-                guard !end, let source = try trigger(spec.sourceAutomationID, in: home) as? HMEventTrigger,
-                      let original = source.events.first(where: { $0.uniqueIdentifier == spec.sourceEventID }) as? HMPresenceEvent,
-                      original.presenceUserType == .customUsers,
+                guard !end, spec.presenceUser == nil,
                       let expected = ["every_exit": HMPresenceEventType.everyExit, "every_entry": .everyEntry][spec.presenceEvent ?? ""],
-                      original.presenceEventType == expected,
-                      let nativeID = spec.nativeSourceID,
-                      AutomationInventory.nativePresenceID(original) == nativeID.uuidString,
-                      let users = spec.selectedMemberIDs, !users.isEmpty, Set(users).count == users.count,
-                      let copy = HKClonePresence(original, users), copy !== original,
-                      copy.presenceUserType == .customUsers, copy.presenceEventType == expected else {
-                    throw failure("Custom presence source changed or could not be copied")
+                      let users = spec.selectedMemberIDs, !users.isEmpty, Set(users).count == users.count else {
+                    throw failure("Invalid selected-person event")
                 }
-                return copy
+                if spec.kind == "clone_presence" {
+                    guard let source = try trigger(spec.sourceAutomationID, in: home) as? HMEventTrigger,
+                          let original = source.events.first(where: { $0.uniqueIdentifier == spec.sourceEventID }) as? HMPresenceEvent,
+                          original.presenceUserType == .customUsers, original.presenceEventType == expected,
+                          let nativeID = spec.nativeSourceID,
+                          AutomationInventory.nativePresenceID(original) == nativeID.uuidString else {
+                        throw failure("Custom presence source changed")
+                    }
+                } else {
+                    guard spec.sourceAutomationID == nil, spec.sourceEventID == nil, spec.nativeSourceID == nil,
+                          let native = spec.nativeHomeID,
+                          AutomationInventory.nativePresenceID(home) == native.uuidString else {
+                        throw failure("Invalid Home for selected people")
+                    }
+                }
+                guard let event = HKSelectedPresence(expected, users),
+                      event.presenceUserType == .customUsers, event.presenceEventType == expected else {
+                    throw failure("Cannot construct selected-person event")
+                }
+                return event
                 #else
-                throw failure("Presence cloning requires the Mac bridge")
+                throw failure("Selected-person events require the Mac bridge")
                 #endif
             case "threshold":
                 let c = try readableCharacteristic(spec.characteristicID, in: home, notifying: true)
@@ -536,9 +549,9 @@ final class AgentBridge {
             throw failure("conditions, additionalConditions and clearConditions are mutually exclusive")
         }
         if r.additionalConditions != nil && r.operation != "update_automation" { throw failure("additionalConditions requires update_automation") }
-        if r.events?.contains(where: { $0.kind == "clone_presence" }) == true {
+        if r.events?.contains(where: { $0.kind == "clone_presence" || $0.kind == "person_presence" }) == true {
             guard r.operation == "create_event_automation", r.events?.count == 1, r.enabled != true else {
-                throw failure("Clone a single presence event into a new disabled automation only")
+                throw failure("Use a single selected-person event in a new disabled automation only")
             }
         }
         if let events = r.events { _ = try makeEvents(events, home: home) }
@@ -1142,7 +1155,7 @@ final class AgentBridge {
                    "liveReadsSupported": true, "membershipWritesVersion": 1, "incrementalSceneWritesVersion": 1,
                    "nativeReferenceWritesVersion": 1, "booleanNormalizationVersion": 1, "migrationPlanVersion": 1,
                    "conditionNormalizationVersion": 1, "thresholdWritesVersion": 1, "structuralWritesVersion": 1, "backupConfigurationVersion": 3, "conditionDiagnosticsVersion": 1, "bridgeRemovalVersion": 1,
-                   "presenceCloneVersion": cloneVersion, "automationRulesVersion": 1, "automationWritesVersion": 2, "deletionWritesVersion": 1, "conditionCompositionVersion": 1, "timeConditionWritesVersion": 1, "automationRulesSource": "HomeKit public API",
+                   "personPresenceVersion": cloneVersion, "presenceCloneVersion": cloneVersion, "automationRulesVersion": 1, "automationWritesVersion": 2, "deletionWritesVersion": 1, "conditionCompositionVersion": 1, "timeConditionWritesVersion": 1, "automationRulesSource": "HomeKit public API",
                    "valuesAreCached": true, "homes": homes], to: "inventory.json")
     }
     private func jsonValue(_ value: Any?) -> Any {

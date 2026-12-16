@@ -118,6 +118,41 @@ A failed or interrupted deletion must be inspected before retrying. Existing MCP
 connections must reconnect to discover the new operation enum. Pairing and
 standalone accessory/Home/user deletion remain unavailable; guarded empty room/group/zone deletion is documented below.
 
+### Select people directly on Mac
+
+Build 22 and client 1.10 support direct selection with `personPresenceVersion: 1`.
+Reconnect existing MCP sessions to refresh the schema. Read `home_inventory`
+and match the desired Home and its `presencePeople` entries. Use each exact
+`id` only in that Home. Names are display hints and can be duplicated. If a
+name is missing or ambiguous, confirm the identity before creating the rule.
+The optional private Mac file
+`~/Library/Application Support/HomeKitten/person-labels.json` maps these IDs
+to local display names without changing Apple Home accounts.
+
+Use `create_event_automation` with a new name, explicit sceneIDs, enabled false,
+and one start event. No source automation is needed.
+
+```json
+{"kind":"person_presence","personIDs":["<person UUID>"],"presenceEvent":"every_exit"}
+```
+
+Use `every_entry` for arrivals. Multiple IDs mean each selected person's
+arrival or departure can trigger the rule. The local client resolves current
+membership in the selected Home at submission, excludes pending invitations,
+and rejects duplicate or unknown IDs. Only the local bridge envelope gets the
+native member references. The Mac app checks the native Home and serialized
+selection. The client then independently compares the saved event, selected
+members, direction, disabled state and scene IDs on result retrieval. Require
+`selectionVerified: true` before enabling with a separate update. Retrieve
+the same transaction again if unverified. Never replay the creation.
+
+Mac CLI and MCP inventories include `personIDs` on supported custom start
+events when the read-only Home store lookup succeeds. Missing person details
+mean unknown membership. Neither the account identifiers nor presence
+location history are returned. Private selectors and the current Mac Home
+store schema are required. This feature does not change location-sharing
+permissions, support guests or implement presence predicates.
+
 ### Clone a selected-person arrival or departure on Mac
 
 Build 21 and client 1.9 expose `presenceCloneVersion: 1` on the Mac bridge.
@@ -143,7 +178,7 @@ serialized selection. The local client supplies member UUIDs only in the
 private bridge request and compares the saved relationship with the source on
 result retrieval. Require `selectionVerified: true` before enabling. An
 `unverified` result can be checked again with the same transaction ID.
-No user identifiers are accepted from the MCP caller or added to inventory. This depends on private selectors and a known Core Data
+Cloning accepts only source references. Native member UUIDs stay out of inventory. This depends on private selectors and a known Core Data
 schema. Missing access, empty selections, guest relationships or incompatible
 OS versions can block cloning. On failure after creation inspect the reported
 UUID for a disabled partial automation before any cleanup. Never replay a

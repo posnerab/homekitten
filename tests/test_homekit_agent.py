@@ -21,6 +21,71 @@ class AgentTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
+    def test_person_presence_without_template(self):
+        home, native, member, peer, outsider, scene, saved = [uuid.uuid4() for _ in range(7)]
+        database = agent.BackupStore().directory / "people.sqlite"
+        db = agent.sqlite3.connect(database)
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE ZMKFHOME (Z_PK, ZMODELID, ZOWNER);
+            CREATE TABLE ZMKFUSER (Z_PK, ZHOME, ZMODELID, ZFIRSTNAME, ZINVITATION);
+        """)
+        db.execute("INSERT INTO ZMKFHOME VALUES(1,?,1)", (native.bytes,))
+        db.executemany("INSERT INTO ZMKFUSER VALUES(?,?,?,?,?)", [
+            (1, 1, member.bytes, None, None), (2, 1, peer.bytes, "Sam", None),
+            (3, 2, outsider.bytes, "Other", None), (4, 1, outsider.bytes, "Pending", 1)])
+        db.commit()
+        h = {"id": str(home).upper(), "nativeHomeID": str(native).upper(), "accessories": [], "automations": []}
+        inventory = {"writesAllowed": True, "sessionID": "live", "personPresenceVersion": 1,
+                     "automationWritesVersion": 2, "homes": [h]}
+        client = agent.LocalClient(database.parent)
+        captured = []
+        def transfer(direction, path, destination):
+            captured.append(json.loads(pathlib.Path(path).read_text()))
+        labels = database.parent / "names.json"
+        with (patch.object(client, "inventory", return_value=inventory), patch.object(client, "transfer", side_effect=transfer),
+              patch.object(agent.media, "DATABASE", database), patch.object(agent, "PERSON_LABELS", labels)):
+            roster = agent.public_inventory(client)["homes"][0]["presencePeople"]
+            self.assertEqual({p["name"] for p in roster}, {"Home owner", "Sam"})
+            self.assertNotIn(str(member).upper(), json.dumps(roster))
+            ids = [p["id"] for p in roster]
+            labels.write_text(json.dumps({ids[0]: "Local alias"}))
+            self.assertEqual(agent.public_inventory(client)["homes"][0]["presencePeople"][0]["name"], "Local alias")
+            event = {"kind": "person_presence", "personIDs": ids, "presenceEvent": "every_entry"}
+            request = {"operation": "create_event_automation", "homeID": h["id"], "name": "Arrival",
+                       "events": [event], "sceneIDs": [str(scene).upper()]}
+            for bad in ({"enabled": True}, {"operation": "update_automation", "objectID": str(saved)},
+                        {"events": [event, event]}, {"endEvents": [event]},
+                        *({"events": [dict(event, **fields)]} for fields in (
+                            {"personIDs": []}, {"personIDs": [ids[0], ids[0].lower()]},
+                            {"personIDs": [str(outsider)]}, {"personIDs": [str(member)]},
+                            {"presenceEvent": "last_exit"}, {"sourceEventID": str(saved)},
+                            {"selectedMemberIDs": [str(outsider)]}))):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    client.submit(dict(request, **bad))
+            with patch.dict(inventory, personPresenceVersion=0), self.assertRaises(RuntimeError):
+                client.submit(request)
+            self.assertEqual(captured, [])
+            client.submit(request)
+            wire, = captured[0]["events"]
+            self.assertEqual(wire["selectedMemberIDs"], sorted([str(member).upper(), str(peer).upper()]))
+            self.assertEqual(wire["nativeHomeID"], h["nativeHomeID"])
+            self.assertNotIn("sourceAutomationID", wire)
+            saved_event = {"presenceUserType": "customUsers", "presenceEventType": "everyEntry"}
+            h["automations"].append({"id": str(saved).upper(), "events": [saved_event], "enabled": False,
+                                     "sceneIDs": request["sceneIDs"]})
+            with patch.object(agent, "selected_members", return_value=wire["selectedMemberIDs"]):
+                agent.verify_presence_copy(inventory, request, str(saved))
+                agent.public_inventory(client)
+                self.assertEqual(set(saved_event["personIDs"]), set(ids))
+            with patch.object(agent, "selected_members", return_value=[str(member).upper()]), self.assertRaises(ValueError):
+                agent.verify_presence_copy(inventory, request, str(saved))
+            db.execute("DELETE FROM ZMKFUSER WHERE Z_PK=1")
+            db.commit()
+            with self.assertRaises(ValueError):
+                client.submit(request)
+            self.assertIn("person_presence", json.dumps(agent.tool_definitions()))
+
     def test_presence_clone_submission(self):
         home, source, event, scene = [str(uuid.uuid4()).upper() for _ in range(4)]
         native, member = [str(uuid.uuid4()).upper() for _ in range(2)]

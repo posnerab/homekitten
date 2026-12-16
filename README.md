@@ -124,9 +124,13 @@ for limits and request-result retrieval.
 
 ### Event automation editing through MCP
 
-The private Mac bridge can [clone a custom presence event](docs/USB_AGENT.md#clone-a-selected-person-arrival-or-departure-on-mac)
+The private Mac bridge can [select people directly](docs/USB_AGENT.md#select-people-directly-on-mac)
+for arrival and departure automations. Use the selected Home’s `presencePeople`
+IDs. Verify the saved selection before enabling the new rule.
+
+The private Mac bridge can also [clone a custom presence event](docs/USB_AGENT.md#clone-a-selected-person-arrival-or-departure-on-mac)
 into a disabled automation with a different set of scenes. It checks the saved
-people against the source without exporting the list.
+people against the source without exposing native account IDs.
 
 `home_change_execute` supports `create_event_automation` and event rule updates
 through `update_automation`: accessory states, calendar/solar times, presence,

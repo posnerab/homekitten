@@ -37,6 +37,77 @@ TIME_CONDITIONS = ("before_time", "after_time")
 COMPARISONS = ["equal", "not_equal", "less_than", "greater_than", "at_most", "at_least"]
 
 
+def presence_people(home, database=None):
+    """Resolve current members by native Home UUID, excluding outstanding invitations."""
+    native = uuid.UUID(home["nativeHomeID"])
+    try:
+        with contextlib.closing(sqlite3.connect((database or media.DATABASE).as_uri() + "?mode=ro",
+                                                uri=True, timeout=0.3)) as db:
+            rows = db.execute("""
+                SELECT u.ZMODELID, u.ZFIRSTNAME, u.Z_PK=h.ZOWNER
+                FROM ZMKFHOME h JOIN ZMKFUSER u ON u.ZHOME=h.Z_PK
+                WHERE h.ZMODELID=? AND u.ZINVITATION IS NULL
+                """, (native.bytes,)).fetchall()
+    except sqlite3.Error as error:
+        raise RuntimeError("Cannot read the Mac Home member list") from error
+    people = {}
+    for raw, first, owner in rows:
+        if not isinstance(raw, bytes) or len(raw) != 16:
+            raise ValueError("Invalid member in Home store")
+        member = str(uuid.UUID(bytes=raw)).upper()
+        key = str(uuid.uuid5(native, "homekitten:person:" + member)).upper()
+        if key in people:
+            raise ValueError("Duplicate Home member")
+        label = (first or "").strip()
+        if not label or "@" in label:
+            label = "Home owner" if owner else "Home member"
+        people[key] = (label, member)
+    return people
+
+
+PERSON_LABELS = pathlib.Path.home() / "Library/Application Support/HomeKitten/person-labels.json"
+
+
+def person_labels():
+    try:
+        data = json.loads(PERSON_LABELS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: label.strip() for key, label in data.items()
+            if isinstance(label, str) and label.strip() and "@" not in label}
+
+
+def public_inventory(client):
+    inventory = client.inventory()
+    if inventory.get("personPresenceVersion", 0) >= 1:
+        labels = person_labels()
+        for home in inventory["homes"]:
+            try:
+                roster = presence_people(home)
+                home["presencePeople"] = [{"id": key, "name": labels.get(key, item[0])} for key, item in roster.items()]
+                keys = {member: key for key, (_, member) in roster.items()}
+                for rule in home.get("automations", []):
+                    for event in rule.get("events") or []:
+                        if event.get("presenceUserType") == "customUsers":
+                            try:
+                                event["personIDs"] = [keys[member] for member in selected_members(event)]
+                                event["customUsersStatus"] = "matchedMacHomeStore"
+                            except (RuntimeError, ValueError, KeyError, TypeError):
+                                event["customUsersStatus"] = "unavailable"
+            except (RuntimeError, ValueError, KeyError, TypeError):
+                home["presencePeopleStatus"] = "unavailable"
+    return inventory
+
+
+def resolve_people(home, spec):
+    roster = presence_people(home)
+    if any(key not in roster for key in spec["personIDs"]):
+        raise ValueError("Selected person is not a current member of this Home")
+    return sorted(roster[key][1] for key in spec["personIDs"])
+
+
 def selected_members(event, database=None):
     """Read only the exact native event. Unsupported schemas and guest lists fail closed."""
     native = uuid.UUID(event["nativeEventID"])
@@ -65,14 +136,20 @@ def verify_presence_copy(inventory, request, message):
     home, = [h for h in inventory["homes"] if h["id"] == request["homeID"]]
     rules = {a["id"]: a for a in home["automations"]}
     saved = rules[saved_id]
-    original, = [e for e in rules[spec["sourceAutomationID"]]["events"] if e["id"] == spec["sourceEventID"]]
     copy, = saved["events"]
     expected = {"every_exit": "everyExit", "every_entry": "everyEntry"}[spec["presenceEvent"]]
+    if spec["kind"] == "person_presence":
+        members = resolve_people(home, spec)
+    else:
+        original, = [e for e in rules[spec["sourceAutomationID"]]["events"] if e["id"] == spec["sourceEventID"]]
+        if (original["nativeEventID"] == copy["nativeEventID"] or original["presenceUserType"] != "customUsers"
+                or original["presenceEventType"] != expected):
+            raise ValueError("Invalid source for presence clone")
+        members = selected_members(original)
     if (saved["enabled"] is not False or set(saved["sceneIDs"]) != set(request["sceneIDs"])
-            or original["nativeEventID"] == copy["nativeEventID"]
-            or any(e["presenceUserType"] != "customUsers" or e["presenceEventType"] != expected for e in (original, copy))
-            or selected_members(original) != selected_members(copy)):
-        raise ValueError("Presence clone does not match source")
+            or copy["presenceUserType"] != "customUsers" or copy["presenceEventType"] != expected
+            or members != selected_members(copy)):
+        raise ValueError("Saved presence selection does not match request")
 
 
 def validate_automation_rules(request):
@@ -107,6 +184,7 @@ def validate_automation_rules(request):
             kind = event.get("kind")
             allowed = {"threshold": {"kind", "characteristicID", "minValue", "maxValue"}, "characteristic": {"kind", "characteristicID", "value"}, "calendar": {"kind", "hour", "minute"},
                        "significant_time": {"kind", "significantEvent", "offsetMinutes"}, "presence": {"kind", "presenceEvent", "presenceUser"},
+                       "person_presence": {"kind", "personIDs", "presenceEvent"},
                        "clone_presence": {"kind", "sourceAutomationID", "sourceEventID", "presenceEvent"},
                        "duration": {"kind", "durationSeconds"}}.get(kind)
             if allowed is None or not set(event) <= allowed:
@@ -126,12 +204,20 @@ def validate_automation_rules(request):
             elif kind == "significant_time":
                 if event.get("significantEvent") not in ("sunrise", "sunset") or type(event.get("offsetMinutes", 0)) is not int or not -720 <= event.get("offsetMinutes", 0) <= 720:
                     raise ValueError("Invalid significant time event")
-            elif kind == "clone_presence":
+            elif kind in ("clone_presence", "person_presence"):
                 if (request["operation"] != "create_event_automation" or field != "events" or len(events) != 1
                         or request.get("enabled", False) is not False or event.get("presenceEvent") not in ("every_exit", "every_entry")):
-                    raise ValueError("Clone a single custom arrival or departure into a new disabled automation only")
-                for key in ("sourceAutomationID", "sourceEventID"):
-                    event[key] = str(uuid.UUID(str(event.get(key)))).upper()
+                    raise ValueError("Use one selected-person event in a new disabled automation only")
+                if kind == "person_presence":
+                    ids = event.get("personIDs")
+                    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+                        raise ValueError("Provide personIDs from this Home's presencePeople")
+                    event["personIDs"] = [str(uuid.UUID(i)).upper() for i in ids]
+                    if len(set(event["personIDs"])) != len(ids):
+                        raise ValueError("Duplicate personIDs")
+                else:
+                    for key in ("sourceAutomationID", "sourceEventID"):
+                        event[key] = str(uuid.UUID(str(event.get(key)))).upper()
             elif kind == "presence":
                 if event.get("presenceEvent") not in ("first_entry", "last_exit", "every_entry") or event.get("presenceUser", "home_users") not in ("home_users", "current_user"):
                     raise ValueError("Invalid presence event")
@@ -328,7 +414,13 @@ class Client:
             raise RuntimeError("Read-only session. Reconnect in HomeKitten with changes allowed.")
         wire = None
         for event in request.get("events", []):
-            if event["kind"] == "clone_presence":
+            if event["kind"] == "person_presence":
+                if inventory.get("personPresenceVersion", 0) < 1:
+                    raise RuntimeError("Install the Mac bridge with personPresenceVersion support")
+                home, = [h for h in inventory["homes"] if h["id"] == request["homeID"]]
+                wire = dict(kind=event["kind"], presenceEvent=event["presenceEvent"],
+                            nativeHomeID=home["nativeHomeID"], selectedMemberIDs=resolve_people(home, event))
+            elif event["kind"] == "clone_presence":
                 if inventory.get("presenceCloneVersion", 0) < 1:
                     raise RuntimeError("Install HomeKitten with presenceCloneVersion support")
                 expected = {"every_exit": "everyExit", "every_entry": "everyEntry"}[event["presenceEvent"]]
@@ -420,7 +512,7 @@ class Client:
                 record = store.load(transaction)
                 request = record.get("request") or {}
                 if (result.get("state") == "completed" and request.get("events")
-                        and request["events"][0].get("kind") == "clone_presence"):
+                        and request["events"][0].get("kind") in ("clone_presence", "person_presence")):
                     if (record.get("outcome") or {}).get("selectionVerified"):
                         return record["outcome"]
                     for attempt in range(5):
@@ -524,6 +616,10 @@ def tool_definitions():
             "kind": {"const": "significant_time"}, "significantEvent": {"enum": ["sunrise", "sunset"]}, "offsetMinutes": {"type": "integer", "minimum": -720, "maximum": 720}}},
         {"type": "object", "additionalProperties": False, "required": ["kind", "presenceEvent"], "properties": {
             "kind": {"const": "presence"}, "presenceEvent": {"enum": ["first_entry", "last_exit", "every_entry"]}, "presenceUser": {"enum": ["home_users", "current_user"]}}},
+        {"type": "object", "additionalProperties": False, "required": ["kind", "personIDs", "presenceEvent"],
+         "description": "New disabled automation only. Choose one or more IDs from this Home's presencePeople. Require selectionVerified before enabling.",
+         "properties": {"kind": {"const": "person_presence"}, "presenceEvent": {"enum": ["every_exit", "every_entry"]},
+                        "personIDs": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string", "format": "uuid"}}}},
         {"type": "object", "additionalProperties": False, "required": ["kind", "sourceAutomationID", "sourceEventID", "presenceEvent"],
          "description": "Copy one custom-user start event into a new disabled automation. Verify selected people before enabling.",
          "properties": {"kind": {"const": "clone_presence"}, "sourceAutomationID": {"type": "string", "format": "uuid"},
@@ -546,7 +642,7 @@ def tool_definitions():
             "kind": {"enum": ["all", "any", "not"]}, "children": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/condition"}}}}
     ]}
     definitions = [
-        {"name": "home_inventory", "description": "Read current HomeKit configuration with UUIDs, automation events, predicate conditions, timing/recurrence rules, and attached actions. Mac nativeMediaActions are separate from scalar actions. Check mediaStatus before assuming coverage. Characteristic values are cached, not fresh sensor reads.",
+        {"name": "home_inventory", "description": "Read current HomeKit configuration with UUIDs, Mac presencePeople for person_presence events, automation events, predicate conditions, timing/recurrence rules, and attached actions. Mac nativeMediaActions are separate from scalar actions. Check mediaStatus before assuming coverage. Characteristic values are cached, not fresh sensor reads.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
         {"name": "home_change_execute", "description": "Execute one HomeKit change automatically in a app-authorized connection session. A durable checksum-verified inventory backup and write-ahead receipt are required before submission; returns backupID and recovery assessment. update_scene replaces scalar actions and blocks known Mac media. remove_media_pause requires the exact request from home_media_pause_preview. Never use scalar removal for media. create_timer and create_event_automation default to disabled. Event/condition arrays replace existing rules; conditions are declarative all/any/not/characteristic/presence/before_time/after_time trees. additionalConditions ANDs with the existing native predicate without reconstructing or dropping any clause. Updates disable the automation while editing; failures may leave it disabled. delete_scene and delete_automation require objectID and accept no other change fields. Deletion is permanent and backed up first. Automation deletion keeps shared scenes; its HomeKit-owned actions belong to the deleted rule. Scenes referenced by any automation or owned by HomeKit cannot be deleted. normalize_automation_conditions flattens redundant native AND groups while preserving characteristic identity/value pairs, OR/NOT and all native clauses; accepts only target UUID. rename_service changes one exact service name; set_service_type changes switch/outlet presentation. delete_room, delete_group and delete_zone require an empty unreferenced object and never cascade. remove_bridge requires complete bridgedAccessoryIDs and auditedOpaqueSceneIDs lists, rejects remaining scene/group/native-rule references, and permanently removes the bridge pairing and children without an automatic inverse.",
          "inputSchema": {"type": "object", "required": ["operation", "homeID"],
@@ -621,7 +717,7 @@ def tool_definitions():
 def dispatch(client, method, params):
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "homekitten-usb", "version": "1.9.0"}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "homekitten-usb", "version": "1.10.0"}}
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -631,7 +727,7 @@ def dispatch(client, method, params):
         try:
             name = params["name"]
             if name == "home_inventory":
-                result = client.inventory()
+                result = public_inventory(client)
             elif name in ("home_change_execute", "home_change_propose"):
                 result = client.submit(args)
             elif name == "home_change_result":
@@ -700,7 +796,7 @@ def main():
         return
     try:
         if args.command == "inventory":
-            result = client.inventory()
+            result = public_inventory(client)
         elif args.command == "backup":
             result = BackupStore().capture(client.inventory(), label=args.label)
         elif args.command == "backups":
