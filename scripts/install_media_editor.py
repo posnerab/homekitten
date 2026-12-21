@@ -18,7 +18,7 @@ def install():
     policy = apple_apps.policy()
     identity = apple_apps.identity(policy)
     host = policy["apps"]["homekitten"]
-    app = EDITOR_APP.parent / host["mac_install"]
+    app = apple_apps.mac_target(host)
     apple_apps.verify(app, host, policy)
     spec = {"bundle_id": EDITOR_ID}
     if EDITOR_APP.is_symlink():

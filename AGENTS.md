@@ -195,8 +195,9 @@ source push alone is not an installed app release.
 ## Verified baseline and next work
 
 As of October 6, 2026: paid-team builds are installed on the physical iPad and
-in `~/Applications/HomeKitten.app` on the Mac. Both have fresh live inventory;
-local Mac access continues with the window minimized. Both paid profiles
+on the Mac. The current Mac destination is `/Applications/HomeKitten.app`.
+Both had fresh live inventory on that date.
+Local Mac access continues with the window minimized. Both paid profiles
 expire October 6, 2027 Central. Seven client tests and both signed builds pass.
 The earlier signed app was installed on the physical iPhone;
 live inventory retrieval, invalid-UUID rejection, and version-2

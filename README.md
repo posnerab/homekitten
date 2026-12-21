@@ -29,7 +29,7 @@ HomeKit rejects an ad-hoc signature. The signing identity and App ID must belong
 From Projects, use the shared certificate-pinned build/verification wrapper:
 
 ```sh
-python3 scripts/apple_apps.py build homekitten --platform mac
+.venv/bin/python local-tools/apple-delivery/delivery.py build homekitten --mac
 python3 scripts/apple_apps.py build homekitten --platform ios --device <paired-device-UDID>
 ```
 
@@ -80,7 +80,7 @@ builds with HomeKit. Fresh paid profiles were verified on October 6, 2026,
 expiring October 6, 2027 (Central time). Inspect the actual embedded profile
 after each release; do not reuse cached seven-day Personal Team profiles.
 
-The signed Mac app is installed under `~/Applications/HomeKitten.app`. Its
+The signed Mac app is installed under `/Applications/HomeKitten.app`. Its
 Agent Access bridge can be read directly without a paired iPad:
 
 ```sh
