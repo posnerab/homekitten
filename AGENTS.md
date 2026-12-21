@@ -16,6 +16,12 @@ install. Do not assume the MCP server has been registered with the running
 agent: the Python CLI works directly from the terminal, and `mcp` mode is an
 optional stdio tool server.
 
+Both the Mac host and the signed network helper belong in `/Applications`.
+Keep the exact filenames in Projects' Apple registry and update the helper with
+`scripts/install_media_editor.py`. Verify both signatures, fresh remote
+inventory and the helper's own Accessibility status over SSH. Preserve the
+existing HomeKit connection, privacy settings and disabled MCP registrations.
+
 ## User's chosen behavior
 
 - The user explicitly rejected approval for every change. Once **Connect &

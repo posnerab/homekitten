@@ -180,6 +180,9 @@ class SceneMediaTests(unittest.TestCase):
             for field in ("homeID", "objectID", "mediaActionID", "mediaAccessoryID"):
                 self.assertEqual(plan[field], request[field])
 
+    def test_signed_editor_uses_system_applications(self):
+        self.assertEqual(media.EDITOR_APP, pathlib.Path("/Applications/HomeKitten Media Editor.app"))
+
     def test_ssh_signature_failure_never_falls_back(self):
         with (patch.dict(media.os.environ, SSH_CONNECTION="test"),
               patch.object(media, "verify_editor", side_effect=RuntimeError("wrong signature")),

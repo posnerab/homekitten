@@ -570,15 +570,18 @@ python3 scripts/apple_apps.py doctor
 python3 homekitten/scripts/install_media_editor.py
 ```
 
-Open `~/Applications/HomeKitten Media Editor.app` in Finder once. In **System
+On initial setup, open `/Applications/HomeKitten Media Editor.app` in Finder once. In **System
 Settings → Privacy & Security → Device Control and Data Access** (Accessibility
 on earlier systems), enable **HomeKitten Media Editor** only. macOS may require
 local authentication. This is a powerful system permission. Avoid granting it
 to SSH, Python or a shell. The helper reads the signed app's current inventory,
 transaction receipt and pre-write evidence under `~/Documents/AgentBridge`.
 The installer verifies the host and helper signatures, preserves an existing
-verified helper under `~/Applications/.HomeKitten-backups`, and never changes
-privacy settings. No iOS or Catalyst app rebuild is needed.
+verified helper under `~/Library/Application Support/AppleDelivery/backups`, and
+never changes privacy settings. After updates check the signed helper over
+the SSH FIFO with the read-only `status` command before requesting any grant.
+An `authorized` response confirms Accessibility. Documents access and a
+particular scene edit require separate evidence. No iOS or Catalyst app rebuild is needed.
 
 Verify from the Windows client with fresh inventory and the preview above.
 Expect `editor: signedMacHelper`, `state: previewed` and

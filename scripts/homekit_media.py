@@ -21,7 +21,7 @@ from homekit_backup import encoded, find
 DATABASE = Path.home() / "Library/HomeKit/core.sqlite"
 INDEX = Path.home() / "Library/Application Support/HomeKitten/SceneMedia/index.json"
 BRIDGE = Path.home() / "Documents/AgentBridge"
-EDITOR_APP = Path.home() / "Applications/HomeKitten Media Editor.app"
+EDITOR_APP = Path("/Applications/HomeKitten Media Editor.app")
 EDITOR_ID = "live.abie.homekitten.media-editor"
 OPERATION = "remove_media_pause"
 FIELDS = {"mediaActionID", "mediaAccessoryID", "mediaPlanToken"}

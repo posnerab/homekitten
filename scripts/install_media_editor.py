@@ -1,5 +1,4 @@
 """Build and install the on-demand Mac GUI helper for HomeKitten over SSH."""
-import datetime
 from pathlib import Path
 import plistlib
 import shutil
@@ -20,7 +19,9 @@ def install():
     host = policy["apps"]["homekitten"]
     app = apple_apps.mac_target(host)
     apple_apps.verify(app, host, policy)
-    spec = {"bundle_id": EDITOR_ID}
+    spec = policy["apps"]["homekitten-media-editor"]
+    if spec["bundle_id"] != EDITOR_ID or apple_apps.mac_target(spec) != EDITOR_APP:
+        raise ValueError("Media editor registry mismatch")
     if EDITOR_APP.is_symlink():
         raise ValueError("Unexpected link at the media editor destination")
     if EDITOR_APP.exists():
@@ -46,22 +47,8 @@ def install():
                         "--options", "runtime", bundle], check=True)
         apple_apps.verify(bundle, spec, policy)
         verify_editor(bundle)
-        backup = None
-        if EDITOR_APP.exists():
-            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            backup = EDITOR_APP.parent / ".HomeKitten-backups" / stamp / EDITOR_APP.name
-            backup.parent.mkdir(mode=0o700, parents=True)
-            EDITOR_APP.rename(backup)
-        try:
-            bundle.rename(EDITOR_APP)
-            apple_apps.verify(EDITOR_APP, spec, policy)
-            verify_editor(EDITOR_APP)
-        except Exception:
-            if EDITOR_APP.exists():
-                EDITOR_APP.rename(bundle)
-            if backup:
-                backup.rename(EDITOR_APP)
-            raise
+        apple_apps.install_mac("homekitten-media-editor", bundle, policy)
+        verify_editor()
     print(f"Verified {EDITOR_APP} ({EDITOR_ID})")
 
 
