@@ -79,14 +79,47 @@ def person_labels():
             if isinstance(label, str) and label.strip() and "@" not in label}
 
 
+def annotate_presence(home):
+    """Attach only roster-matched labels, including nested predicates and end events."""
+    names = {p["id"]: p["name"] for p in home.get("presencePeople", [])}
+
+    def visit(node):
+        if isinstance(node, list):
+            for child in node:
+                visit(child)
+        elif isinstance(node, dict):
+            if node.get("kind") == "HMPresenceEvent":
+                ids = node.get("personIDs", [])
+                if ids and all(key in names for key in ids):
+                    node["personNames"] = [names[key] for key in ids]
+                else:
+                    node.pop("personNames", None)
+                return
+            for value in node.values():
+                visit(value)
+
+    for rule in home.get("automations", []):
+        for key in ("events", "endEvents", "predicate"):
+            visit(rule.get(key))
+
+
 def public_inventory(client):
     inventory = client.inventory()
     if inventory.get("personPresenceVersion", 0) >= 1:
         labels = person_labels()
         for home in inventory["homes"]:
+            if inventory.get("signedPresenceVersion") and home.get("presencePeople"):
+                for person in home["presencePeople"]:
+                    person["name"] = labels.get(person["id"], person["name"])
+                annotate_presence(home)
+                if home.get("presencePeopleStatus") == "matchedMacHomeStore":
+                    continue
             try:
                 roster = presence_people(home)
+                if not roster:
+                    raise ValueError("No current members")
                 home["presencePeople"] = [{"id": key, "name": labels.get(key, item[0])} for key, item in roster.items()]
+                home["presencePeopleStatus"] = "matchedMacHomeStore"
                 keys = {member: key for key, (_, member) in roster.items()}
                 for rule in home.get("automations", []):
                     for event in rule.get("events") or []:
@@ -97,7 +130,8 @@ def public_inventory(client):
                             except (RuntimeError, ValueError, KeyError, TypeError):
                                 event["customUsersStatus"] = "unavailable"
             except (RuntimeError, ValueError, KeyError, TypeError):
-                home["presencePeopleStatus"] = "unavailable"
+                home.setdefault("presencePeopleStatus", "unavailable")
+            annotate_presence(home)
     return inventory
 
 
@@ -137,8 +171,27 @@ def verify_presence_copy(inventory, request, message):
     rules = {a["id"]: a for a in home["automations"]}
     saved = rules[saved_id]
     copy, = saved["events"]
+    signed = inventory.get("signedPresenceVersion", 0) >= 1
+    condition = request.get("conditions", {})
+    if condition.get("kind") == "person_presence":
+        predicate = saved["predicate"]
+        target = predicate["right"]["value"]
+        direction = "firstEntryOrAtHome" if condition["presence"] == "at_home" else "lastExitOrNotAtHome"
+        if (not signed or saved["enabled"] is not False or set(saved["sceneIDs"]) != set(request["sceneIDs"])
+                or predicate["operator"] != "equal" or predicate["left"]["keyPath"] != "presence"
+                or target["presenceUserType"] != "customUsers" or target["presenceEventType"] != direction
+                or target.get("personIDs") != condition["personIDs"] or copy["characteristicID"] != spec["characteristicID"]
+                or copy["triggerValue"] != spec["value"]):
+            raise ValueError("Saved presence condition does not match request")
+        return
     expected = {"every_exit": "everyExit", "every_entry": "everyEntry"}[spec["presenceEvent"]]
     if spec["kind"] == "person_presence":
+        if signed and set(spec["personIDs"]) <= {p["id"] for p in home.get("presencePeople", [])}:
+            if (saved["enabled"] is not False or set(saved["sceneIDs"]) != set(request["sceneIDs"])
+                    or copy["presenceUserType"] != "customUsers" or copy["presenceEventType"] != expected
+                    or sorted(copy.get("personIDs", [])) != sorted(spec["personIDs"])):
+                raise ValueError("Saved presence selection does not match request")
+            return
         members = resolve_people(home, spec)
     else:
         original, = [e for e in rules[spec["sourceAutomationID"]]["events"] if e["id"] == spec["sourceEventID"]]
@@ -242,6 +295,14 @@ def validate_automation_rules(request):
                         or type(hour) is not int or not 0 <= hour < 24
                         or type(minute) is not int or not 0 <= minute < 60):
                     raise ValueError("Invalid clock condition")
+        elif node.get("kind") == "person_presence":
+            ids = node.get("personIDs")
+            if (set(node) != {"kind", "presence", "personIDs"} or depth or field != "conditions"
+                    or request["operation"] != "create_event_automation" or request.get("enabled", False) is not False
+                    or len(request.get("events", [])) != 1 or request["events"][0].get("kind") != "characteristic"
+                    or node.get("presence") not in ("at_home", "not_home") or not isinstance(ids, list) or len(ids) != 1):
+                raise ValueError("Use one person on a new disabled characteristic automation")
+            node["personIDs"] = [str(uuid.UUID(str(ids[0]))).upper()]
         elif node.get("kind") == "presence":
             if not set(node) <= {"kind", "presence", "presenceUser"} or node.get("presence") not in ("at_home", "not_home") or node.get("presenceUser", "home_users") not in ("home_users", "current_user"):
                 raise ValueError("Invalid presence condition")
@@ -413,11 +474,21 @@ class Client:
         if not inventory.get("writesAllowed"):
             raise RuntimeError("Read-only session. Reconnect in HomeKitten with changes allowed.")
         wire = None
+        condition = request.get("conditions", {})
+        if condition.get("kind") == "person_presence":
+            home, = [h for h in inventory["homes"] if h["id"] == request["homeID"]]
+            if not inventory.get("signedPresenceVersion") or condition["personIDs"][0] not in {
+                    p["id"] for p in home.get("presencePeople", [])}:
+                raise ValueError("Selected person not available from signed Mac bridge")
         for event in request.get("events", []):
             if event["kind"] == "person_presence":
                 if inventory.get("personPresenceVersion", 0) < 1:
                     raise RuntimeError("Install the Mac bridge with personPresenceVersion support")
                 home, = [h for h in inventory["homes"] if h["id"] == request["homeID"]]
+                if inventory.get("signedPresenceVersion") and set(event["personIDs"]) <= {
+                        p["id"] for p in home.get("presencePeople", [])}:
+                    wire = dict(event, nativeHomeID=home["nativeHomeID"])
+                    continue
                 wire = dict(kind=event["kind"], presenceEvent=event["presenceEvent"],
                             nativeHomeID=home["nativeHomeID"], selectedMemberIDs=resolve_people(home, event))
             elif event["kind"] == "clone_presence":
@@ -512,7 +583,8 @@ class Client:
                 record = store.load(transaction)
                 request = record.get("request") or {}
                 if (result.get("state") == "completed" and request.get("events")
-                        and request["events"][0].get("kind") in ("clone_presence", "person_presence")):
+                        and (request["events"][0].get("kind") in ("clone_presence", "person_presence")
+                             or request.get("conditions", {}).get("kind") == "person_presence")):
                     if (record.get("outcome") or {}).get("selectionVerified"):
                         return record["outcome"]
                     for attempt in range(5):
@@ -634,6 +706,10 @@ def tool_definitions():
         {"type": "object", "additionalProperties": False, "required": ["kind", "significantEvent"], "properties": {
             "kind": {"enum": list(TIME_CONDITIONS)}, "significantEvent": {"enum": ["sunrise", "sunset"]},
             "offsetMinutes": {"type": "integer", "minimum": -720, "maximum": 720}}},
+        {"type": "object", "additionalProperties": False, "required": ["kind", "presence", "personIDs"],
+         "description": "New disabled characteristic rule only. Verify selectionVerified before enabling.",
+         "properties": {"kind": {"const": "person_presence"}, "presence": {"enum": ["at_home", "not_home"]},
+                        "personIDs": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"type": "string", "format": "uuid"}}}},
         {"type": "object", "additionalProperties": False, "required": ["kind", "presence"], "properties": {
             "kind": {"const": "presence"}, "presence": {"enum": ["at_home", "not_home"]}, "presenceUser": {"enum": ["home_users", "current_user"]}}},
         {"type": "object", "additionalProperties": False, "required": ["kind", "characteristicID", "value"], "properties": {
@@ -642,7 +718,7 @@ def tool_definitions():
             "kind": {"enum": ["all", "any", "not"]}, "children": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/condition"}}}}
     ]}
     definitions = [
-        {"name": "home_inventory", "description": "Read current HomeKit configuration with UUIDs, Mac presencePeople for person_presence events, automation events, predicate conditions, timing/recurrence rules, and attached actions. Mac nativeMediaActions are separate from scalar actions. Check mediaStatus before assuming coverage. Characteristic values are cached, not fresh sensor reads.",
+        {"name": "home_inventory", "description": "Read current HomeKit configuration with UUIDs, Mac presencePeople and matched personNames on events and predicates, automation events, predicate conditions, timing/recurrence rules, and attached actions. Mac nativeMediaActions are separate from scalar actions. Check mediaStatus before assuming coverage. Characteristic values are cached, not fresh sensor reads.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
         {"name": "home_change_execute", "description": "Execute one HomeKit change automatically in a app-authorized connection session. A durable checksum-verified inventory backup and write-ahead receipt are required before submission; returns backupID and recovery assessment. update_scene replaces scalar actions and blocks known Mac media. remove_media_pause requires the exact request from home_media_pause_preview. Never use scalar removal for media. create_timer and create_event_automation default to disabled. Event/condition arrays replace existing rules; conditions are declarative all/any/not/characteristic/presence/before_time/after_time trees. additionalConditions ANDs with the existing native predicate without reconstructing or dropping any clause. Updates disable the automation while editing; failures may leave it disabled. delete_scene and delete_automation require objectID and accept no other change fields. Deletion is permanent and backed up first. Automation deletion keeps shared scenes; its HomeKit-owned actions belong to the deleted rule. Scenes referenced by any automation or owned by HomeKit cannot be deleted. normalize_automation_conditions flattens redundant native AND groups while preserving characteristic identity/value pairs, OR/NOT and all native clauses; accepts only target UUID. rename_service changes one exact service name; set_service_type changes switch/outlet presentation. delete_room, delete_group and delete_zone require an empty unreferenced object and never cascade. remove_bridge requires complete bridgedAccessoryIDs and auditedOpaqueSceneIDs lists, rejects remaining scene/group/native-rule references, and permanently removes the bridge pairing and children without an automatic inverse.",
          "inputSchema": {"type": "object", "required": ["operation", "homeID"],

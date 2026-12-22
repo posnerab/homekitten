@@ -2,6 +2,7 @@
 #import <HomeKit/HMPresenceEvent.h>
 
 #import <HomeKit/HMUser.h>
+#import <HomeKit/HMHome.h>
 @interface HMUser (HomeKittenMember)
 - (instancetype)initWithUserID:(NSString *)identifier name:(NSString *)name uuid:(NSUUID *)uuid home:(id)home;
 @end
@@ -12,6 +13,29 @@
                                     users:(NSArray<HMUser *> *)users;
 - (NSDictionary *)_serializeForAdd;
 @end
+
+// Only inspect membership exposed to this signed client. No account handles.
+static inline NSArray<HMUser *> * _Nonnull HKHomePeople(HMHome * _Nonnull home) {
+    @try {
+        NSMutableArray *members = [NSMutableArray arrayWithObject:home.currentUser];
+        if ([home respondsToSelector:NSSelectorFromString(@"users")]) {
+            for (id member in [home valueForKey:@"users"]) {
+                if ([member isKindOfClass:HMUser.class] && ![members containsObject:member]) [members addObject:member];
+            }
+        }
+        return members;
+    } @catch (NSException *exception) { return @[]; }
+}
+
+static inline NSArray<NSString *> * _Nullable HKPresenceMembers(HMPresenceEvent * _Nonnull event) {
+    @try {
+        if (![event respondsToSelector:@selector(_serializeForAdd)]) return nil;
+        NSArray *ids = [event _serializeForAdd][@"kPresenceEventUsers"];
+        if (![ids isKindOfClass:NSArray.class] || !ids.count) return nil;
+        for (id value in ids) if (![value isKindOfClass:NSString.class]) return nil;
+        return ids;
+    } @catch (NSException *exception) { return nil; }
+}
 
 static inline HMPresenceEvent * _Nullable HKSelectedPresence(HMPresenceEventType direction,
                                                           NSArray<NSUUID *> * _Nonnull users) {

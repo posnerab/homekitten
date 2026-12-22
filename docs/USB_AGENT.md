@@ -120,6 +120,32 @@ standalone accessory/Home/user deletion remain unavailable; guarded empty room/g
 
 ### Select people directly on Mac
 
+Build 26 exposes `signedPresenceVersion: 1` on Mac Catalyst. The signed app
+reads only Home membership and selected trigger references from the local
+Home store in read-only mode. If macOS denies access it reports only visible
+HomeKit users. The Mac runtime file includes `memberStoreReadable` and the
+system's `accessorySetupSupported` flag. Preserve the installed app's identity
+and privacy grants. SSH clients need no independent Home database permission.
+The local CLI and MCP resolve private display labels and expose `personIDs`
+and matched `personNames` on presence events and supported conditions.
+Current-user triggers use the saved trigger owner when available. Household
+scope stays household-wide. Unmatched or unsupported selections are unknown.
+This metadata describes the selected people, not whether they are home.
+
+For an individual check, create a disabled event automation with one
+characteristic trigger and this top-level condition.
+
+```json
+{"kind":"person_presence","personIDs":["<Home-scoped person UUID>"],"presence":"at_home"}
+```
+
+Use `not_home` for the complementary rule. Use only a verified person from
+the same Home. Require `selectionVerified: true`, compare the saved event,
+condition and scenes, then enable separately. The signed app inspects the
+stored predicate as a property list without instantiating archived objects.
+Unsupported schemas or unresolved selections require inspection. Never
+infer a person's selection from a rule name or replace it with everyone.
+
 Build 22 and client 1.10 support direct selection with `personPresenceVersion: 1`.
 Reconnect existing MCP sessions to refresh the schema. Read `home_inventory`
 and match the desired Home and its `presencePeople` entries. Use each exact
@@ -345,8 +371,8 @@ Each event automation exposes `events`, `endEvents`, `predicate`, `recurrences`,
 Characteristic and threshold events include stable characteristic/service/accessory
 references and trigger values or ranges. Calendar events expose date components;
 sunrise/sunset events include signed offset components. Duration events use seconds.
-Presence events expose event/user scope; custom user membership is explicitly
-marked unavailable because the public API does not expose it. Location events
+Presence events expose event/user scope. Mac builds can additionally match
+custom members as described above. Location events
 include the exposed region and entry/exit flags. Timer triggers include their fire
 date, time zone, and recurrence components. Unspecified components remain absent;
 weekday numbers follow Foundation (Sunday 1, Saturday 7).

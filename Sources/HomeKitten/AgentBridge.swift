@@ -60,6 +60,7 @@ struct AgentEvent: Codable, Sendable, Equatable {
     var nativeSourceID: UUID? = nil
     var nativeHomeID: UUID? = nil
     var selectedMemberIDs: [UUID]? = nil
+    var personIDs: [UUID]? = nil
     var minValue: Double? = nil
     var maxValue: Double? = nil
 }
@@ -71,6 +72,7 @@ struct AgentCondition: Codable, Sendable {
     var significantEvent: String?
     var offsetMinutes: Int?
     let presence: String?
+    var personIDs: [UUID]? = nil
     let presenceUser: String?
     let characteristicID: UUID?
     let comparison: String?
@@ -429,9 +431,18 @@ final class AgentBridge {
                 #if targetEnvironment(macCatalyst)
                 guard !end, spec.presenceUser == nil,
                       let expected = ["every_exit": HMPresenceEventType.everyExit, "every_entry": .everyEntry][spec.presenceEvent ?? ""],
-                      let users = spec.selectedMemberIDs, !users.isEmpty, Set(users).count == users.count else {
+                      spec.selectedMemberIDs == nil || spec.personIDs == nil else {
                     throw failure("Invalid selected-person event")
                 }
+                let users: [UUID]
+                if let ids = spec.personIDs {
+                    guard spec.kind == "person_presence", let directory = PresenceDirectory(home) else {
+                        throw failure("Missing Home member directory")
+                    }
+                    users = ids.compactMap { directory.scoped[$0] }
+                    guard users.count == ids.count else { throw failure("Unknown member of this Home") }
+                } else { users = spec.selectedMemberIDs ?? [] }
+                guard !users.isEmpty, Set(users).count == users.count else { throw failure("Invalid member list") }
                 if spec.kind == "clone_presence" {
                     guard let source = try trigger(spec.sourceAutomationID, in: home) as? HMEventTrigger,
                           let original = source.events.first(where: { $0.uniqueIdentifier == spec.sourceEventID }) as? HMPresenceEvent,
@@ -493,6 +504,23 @@ final class AgentBridge {
 
     private func makeCondition(_ spec: AgentCondition, home: HMHome, depth: Int = 0) throws -> NSPredicate {
         guard depth < 8 else { throw failure("Condition tree is too deep") }
+        if let ids = spec.personIDs {
+            #if targetEnvironment(macCatalyst)
+            guard spec.kind == "person_presence", depth == 0, ids.count == 1, let id = ids.first,
+                  spec.presenceUser == nil, spec.children == nil, spec.characteristicID == nil,
+                  spec.value == nil, spec.comparison == nil, spec.hour == nil, spec.minute == nil,
+                  spec.significantEvent == nil, spec.offsetMinutes == nil,
+                  let type = ["at_home": HMPresenceEventType.firstEntry, "not_home": .lastExit][spec.presence ?? ""],
+                  let directory = PresenceDirectory(home), let user = directory.scoped[id],
+                  let event = HKSelectedPresence(type, [user]), event.presenceUserType == .customUsers,
+                  event.presenceEventType == type, directory.selection(event) == [id.uuidString] else {
+                throw failure("Invalid selected-person presence condition")
+            }
+            return HMEventTrigger.predicateForEvaluatingTrigger(withPresence: event)
+            #else
+            throw failure("Selected-person conditions require the Mac bridge")
+            #endif
+        }
         if ["before_time", "after_time"].contains(spec.kind) {
             guard spec.children == nil, spec.value == nil, spec.characteristicID == nil,
                   spec.presence == nil, spec.presenceUser == nil, spec.comparison == nil else { throw failure("Invalid time condition") }
@@ -549,6 +577,11 @@ final class AgentBridge {
             throw failure("conditions, additionalConditions and clearConditions are mutually exclusive")
         }
         if r.additionalConditions != nil && r.operation != "update_automation" { throw failure("additionalConditions requires update_automation") }
+        if r.conditions?.personIDs != nil || r.additionalConditions?.personIDs != nil {
+            guard r.operation == "create_event_automation", r.enabled != true, r.additionalConditions == nil else {
+                throw failure("Create a disabled automation to verify its selected-person condition first")
+            }
+        }
         if r.events?.contains(where: { $0.kind == "clone_presence" || $0.kind == "person_presence" }) == true {
             guard r.operation == "create_event_automation", r.events?.count == 1, r.enabled != true else {
                 throw failure("Use a single selected-person event in a new disabled automation only")
@@ -1155,7 +1188,7 @@ final class AgentBridge {
                    "liveReadsSupported": true, "membershipWritesVersion": 1, "incrementalSceneWritesVersion": 1,
                    "nativeReferenceWritesVersion": 1, "booleanNormalizationVersion": 1, "migrationPlanVersion": 1,
                    "conditionNormalizationVersion": 1, "thresholdWritesVersion": 1, "structuralWritesVersion": 1, "backupConfigurationVersion": 3, "conditionDiagnosticsVersion": 1, "bridgeRemovalVersion": 1,
-                   "personPresenceVersion": cloneVersion, "presenceCloneVersion": cloneVersion, "automationRulesVersion": 1, "automationWritesVersion": 2, "deletionWritesVersion": 1, "conditionCompositionVersion": 1, "timeConditionWritesVersion": 1, "automationRulesSource": "HomeKit public API",
+                   "signedPresenceVersion": cloneVersion, "personPresenceVersion": cloneVersion, "presenceCloneVersion": cloneVersion, "automationRulesVersion": 1, "automationWritesVersion": 2, "deletionWritesVersion": 1, "conditionCompositionVersion": 1, "timeConditionWritesVersion": 1, "automationRulesSource": "HomeKit public API",
                    "valuesAreCached": true, "homes": homes], to: "inventory.json")
     }
     private func jsonValue(_ value: Any?) -> Any {

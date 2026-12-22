@@ -1,4 +1,7 @@
 import SwiftUI
+#if targetEnvironment(macCatalyst)
+import HomeKit
+#endif
 
 @main
 struct HomeKittenApp: App {
@@ -82,6 +85,10 @@ final class MacAgentLifecycle: NSObject, UIApplicationDelegate {
             var runtime = state
             runtime["bridgeRunning"] = bridge.running
             runtime["busy"] = bridge.hasActiveOperation
+            if #available(macCatalyst 27.0, *) {
+                runtime["accessorySetupSupported"] = HMAccessorySetupManager.isSupported
+            }
+            runtime["memberStoreReadable"] = PresenceDirectory.storeReadable
             runtime["capturedAt"] = ISO8601DateFormatter().string(from: Date())
             let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("AgentBridge/mac-runtime.json")

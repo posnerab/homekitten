@@ -124,6 +124,12 @@ for limits and request-result retrieval.
 
 ### Event automation editing through MCP
 
+Mac build 26 also resolves people on saved presence events and individual
+presence checks for remote clients. Inspect `presencePeopleStatus` and
+`personNames` in a fresh inventory. The signed Mac app performs the protected
+read. No SSH or terminal privacy grant is needed. See the
+[selection and verification contract](docs/USB_AGENT.md#select-people-directly-on-mac).
+
 The private Mac bridge can [select people directly](docs/USB_AGENT.md#select-people-directly-on-mac)
 for arrival and departure automations. Use the selected Home’s `presencePeople`
 IDs. Verify the saved selection before enabling the new rule.

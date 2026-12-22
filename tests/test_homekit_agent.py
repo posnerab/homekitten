@@ -21,6 +21,35 @@ class AgentTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
+    def test_signed_inventory_annotates_conditions_and_rejects_wrong_selection(self):
+        home, member, char, scene, rule = [str(uuid.uuid4()).upper() for _ in range(5)]
+        event = dict(kind="HMPresenceEvent", presenceUserType="customUsers", presenceEventType="firstEntryOrAtHome",
+                     personIDs=[member])
+        trigger = dict(id=rule, enabled=False, sceneIDs=[scene],
+                       events=[dict(characteristicID=char, triggerValue=0)],
+                       predicate=dict(operator="equal", left=dict(keyPath="presence"), right=dict(value=event)))
+        data = dict(homes=[dict(id=home, presencePeople=[dict(id=member, name="Sam")],
+                               presencePeopleStatus="matchedMacHomeStore", automations=[trigger])],
+                    signedPresenceVersion=1, personPresenceVersion=1)
+        with patch.object(agent, "presence_people", side_effect=AssertionError("No additional store read")):
+            agent.public_inventory(unittest.mock.Mock(inventory=lambda: data))
+        self.assertEqual(event["personNames"], ["Sam"])
+        request = dict(homeID=home, name="Probe", operation="create_event_automation", enabled=False, sceneIDs=[scene],
+                       events=[dict(kind="characteristic", characteristicID=char, value=0)],
+                       conditions=dict(kind="person_presence", personIDs=[member], presence="at_home"))
+        agent.validate_automation_rules(request)
+        message = "Event automation saved: " + rule
+        agent.verify_presence_copy(data, request, message)
+        for fields in (dict(enabled=True), dict(operation="update_automation"),
+                       dict(conditions=dict(request["conditions"], personIDs=[]))):
+            with self.assertRaises(ValueError):
+                agent.validate_automation_rules(dict(request, **fields))
+        event["personIDs"] = [str(uuid.uuid4()).upper()]
+        with self.assertRaises(ValueError):
+            agent.verify_presence_copy(data, request, message)
+        agent.annotate_presence(data["homes"][0])
+        self.assertNotIn("personNames", event)
+
     def test_person_presence_without_template(self):
         home, native, member, peer, outsider, scene, saved = [uuid.uuid4() for _ in range(7)]
         database = agent.BackupStore().directory / "people.sqlite"
